@@ -2,20 +2,25 @@
 namespace sarab.manager
 
 test "manager: filter_entry_indices and count_by_kind" {
-    let lib = sarab.Library.from_names(["alpha.png", "beta.jpg"])
+    let yt = [sarab.YouTubeEntry { id: "LXb3EKWsInQ", title: "Costa Rica 2K", url: "https://www.youtube.com/watch?v=LXb3EKWsInQ", width: 2560u32, height: 1440u32, fps: 60u32 }]
+    let lib = sarab.Library.from_media(["alpha.png", "beta.jpg"], ["loop.mp4"], yt)
     let entries = lib.entries()
-    let (sc, pic) = count_by_kind(entries.view_of())
-    assert sc == 3u64 && pic == 2u64
+    let (sc, pic, vid, ytc) = count_by_kind(entries.view_of())
+    assert sc == 3u64 && pic == 2u64 && vid == 1u64 && ytc == 1u64
     let all = filter_entry_indices(entries.view_of(), .All)
-    assert all.len() == 5u64
+    assert all.len() == 7u64
     let scenes = filter_entry_indices(entries.view_of(), .Scenes)
     assert scenes.len() == 3u64
     let pics = filter_entry_indices(entries.view_of(), .Pictures)
     assert pics.len() == 2u64
     assert entries[pics[0]].id() == "picture:alpha.png"
+    let vids = filter_entry_indices(entries.view_of(), .Videos)
+    assert vids.len() == 1u64 && entries[vids[0]].id() == "video:loop.mp4"
+    let yts = filter_entry_indices(entries.view_of(), .YouTube)
+    assert yts.len() == 1u64 && entries[yts[0]].id() == "youtube:LXb3EKWsInQ"
 }
 
-test "manager: quality and fps mapping" {
+test "manager: quality, fps, and youtube height mapping" {
     assert quality_index(.Low) == 0u64
     assert quality_index(.Balanced) == 1u64
     assert quality_index(.High) == 2u64
@@ -28,6 +33,8 @@ test "manager: quality and fps mapping" {
     assert fps_index(60u32) == 3u64
     assert fps_index(29u32) == 2u64
     assert fps_at(0u64) == 15u32 && fps_at(3u64) == 60u32
+    assert yt_height_at(0u64) == 1080u32 && yt_height_at(1u64) == 1440u32 && yt_height_at(2u64) == 2160u32
+    assert youtube_format_spec(1440u32).contains("height<=1440")
 }
 
 test "manager: formatting helpers" {

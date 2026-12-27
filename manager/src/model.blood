@@ -6,18 +6,23 @@ pub enum FilterTab {
     All
     Scenes
     Pictures
+    Videos
+    YouTube
 }
 
 pub const THUMB_W: u32 = 256u32
 pub const THUMB_H: u32 = 144u32
 
 pub const FPS_CHOICES: [u32; 4] = [15u32, 24u32, 30u32, 60u32]
+pub const YT_HEIGHTS: [u32; 3] = [1080u32, 1440u32, 2160u32]
 
 pub fn entry_matches_tab(e: sarab.Wallpaper, tab: FilterTab) -> bool {
     match tab {
         .All => true
         .Scenes => e.kind == .Scene
         .Pictures => e.kind == .Picture
+        .Videos => e.kind == .Video
+        .YouTube => e.kind == .YouTube
     }
 }
 
@@ -31,16 +36,20 @@ pub fn filter_entry_indices(entries: [sarab.Wallpaper], tab: FilterTab) -> Vec<u
     out
 }
 
-pub fn count_by_kind(entries: [sarab.Wallpaper]) -> (u64, u64) {
+pub fn count_by_kind(entries: [sarab.Wallpaper]) -> (u64, u64, u64, u64) {
     let scenes: u64 = 0u64
     let pics: u64 = 0u64
+    let vids: u64 = 0u64
+    let yts: u64 = 0u64
     for i in 0..entries.len() {
         match entries[i].kind {
             .Scene => scenes += 1u64
             .Picture => pics += 1u64
+            .Video => vids += 1u64
+            .YouTube => yts += 1u64
         }
     }
-    (scenes, pics)
+    (scenes, pics, vids, yts)
 }
 
 pub fn quality_index(q: sarab.Quality) -> u64 {
@@ -82,6 +91,18 @@ pub fn fps_at(ix: u64) -> u32 {
     } else {
         sarab.DEFAULT_FPS
     }
+}
+
+pub fn yt_height_at(ix: u64) -> u32 {
+    if ix < 3u64 {
+        YT_HEIGHTS[ix]
+    } else {
+        1440u32
+    }
+}
+
+pub fn youtube_format_spec(max_height: u32) -> str {
+    "bv*[height<=${max_height}][ext=mp4]/bv*[height<=${max_height}]/b[ext=mp4]/b"
 }
 
 /// Format bytes as one-decimal megabytes (MiB), e.g. `"16.4 MB"`.

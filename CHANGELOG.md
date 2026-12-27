@@ -2,6 +2,19 @@
 
 All notable changes to **Sarab** are documented in this file.
 
+## [0.2.0] - 2026-12-27
+
+### Added
+- **GPU-Accelerated 2K/4K @ 60 FPS Video Engine (`worker/platform/video_d3d11.c`)**:
+  - Native Windows Media Foundation (`IMFSourceReader` + `IMFDXGIDeviceManager`) + `ID3D11VideoProcessorBlt` + DirectComposition swapchain presentation behind `SHELLDLL_DefView`.
+  - Supports local `.mp4`, `.m4v`, `.mov`, `.webm`, and `.mkv` files in `%USERPROFILE%\Videos\Sarab` (or `Pictures\Sarab`) with aspect-preserving GPU cover-crop scaling and seamless looping (~1.2–2.2 ms/frame, ~101 MB WS / ~120 MB private RAM on `2560×1440 @ 60 FPS`).
+  - Automatic cleanup of D3D11/MF resources when switching back to procedural scenes or pictures.
+  - Restores the saved `selection.json` wallpaper automatically on worker startup.
+- **YouTube Wallpaper Support (`core/src/youtube.blood`, `manager/src/main.blood`)**:
+  - Strict YouTube URL/ID parsing (`watch?v=`, `youtu.be/`, `/shorts/`, `/live/`, `/embed/`) and `youtube.json` persistence.
+  - Non-blocking background downloader in `Sarab Manager` with `1080p` / `2K` / `4K` resolution selector, thumbnail previews, and automatic `yt-dlp.exe` bootstrap on first use.
+  - Added `Videos` and `YouTube` library filter tabs and `Videos` folder shortcut.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

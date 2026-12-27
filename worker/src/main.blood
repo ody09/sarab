@@ -29,10 +29,12 @@ struct Worker {
     host: u64
     data_dir: str
     pictures_dir: str
+    videos_dir: str
     config_path: str
     selection_path: str
     status_path: str
     control_path: str
+    youtube_path: str
     config: sarab.Config
     library: sarab.Library
     current: str
@@ -41,6 +43,11 @@ struct Worker {
     targets: Vec<Target>
     mon_gen: u32
     picture_active: bool
+    video_active: bool
+    video_w: u32
+    video_h: u32
+    video_fps_num: u32
+    video_fps_den: u32
     dirty: bool
     status_now: bool
     clock_ns: u64
@@ -71,6 +78,18 @@ priv fn mono_ns() -> u64 needs { std.sys.Clock } {
 priv fn frame_interval_ns(fps: u32) -> u64 {
     let f = sarab.normalize_fps(fps).to_u64()
     1_000_000_000u64 / f
+}
+
+priv fn active_interval_ns(w: Worker) -> u64 {
+    if !w.video_active {
+        return frame_interval_ns(w.config.fps)
+    }
+    let num = if w.video_fps_num > 0u32 { w.video_fps_num.to_u64() } else { 60u64 }
+    let den = if w.video_fps_den > 0u32 { w.video_fps_den.to_u64() } else { 1u64 }
+    let raw = (1_000_000_000u64 * den) / num
+    let min_ns = 1_000_000_000u64 / 60u64
+    let max_ns = 1_000_000_000u64
+    if raw < min_ns { min_ns } else if raw > max_ns { max_ns } else { raw }
 }
 
 priv fn pause_mask(w: Worker) -> u32 needs { HostSarab } {
@@ -145,26 +164,52 @@ priv fn save_selection(w: Worker) needs { std.sys.Fs } {
     let _ok = write_atomic_text(w.selection_path, sarab.encode_selection(w.current))
 }
 
-/// Rescan the pictures folder; returns true when the picture list changed.
-priv fn scan_pictures(mut w: Worker) -> bool needs { std.sys.Fs } {
-    let names: Vec<str> = []
+/// Rescan the pictures, videos, and YouTube library; returns true when the catalog changed.
+priv fn scan_media(mut w: Worker) -> bool needs { std.sys.Fs } {
+    let pics: Vec<str> = []
+    let vids: Vec<str> = []
     match try std.sys.Fs.list(w.pictures_dir) {
         .Ok(entries) => {
             for e in entries {
-                if e.kind == .File && sarab.is_picture_name(e.name) {
-                    names.push(e.name.clone())
+                if e.kind == .File {
+                    if sarab.is_picture_name(e.name) {
+                        pics.push(e.name.clone())
+                    } else if sarab.is_video_name(e.name) {
+                        vids.push(e.name.clone())
+                    }
                 }
             }
         }
         .Err(_) => {}
     }
-    let fresh = sarab.Library.from_names(names)
+    match try std.sys.Fs.list(w.videos_dir) {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind == .File && sarab.is_video_name(e.name) {
+                    vids.push(e.name.clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let yt_items = sarab.decode_youtube_list(read_text_or(w.youtube_path, ""))
+    let fresh = sarab.Library.from_media(pics, vids, yt_items)
     let same = fresh.pictures.len() == w.library.pictures.len()
+        && fresh.videos.len() == w.library.videos.len()
+        && fresh.youtube.len() == w.library.youtube.len()
     if same {
         for i in 0..fresh.pictures.len() {
-            if fresh.pictures[i] != w.library.pictures[i] {
-                same = false
-            }
+            if fresh.pictures[i] != w.library.pictures[i] { same = false }
+        }
+    }
+    if same {
+        for i in 0..fresh.videos.len() {
+            if fresh.videos[i] != w.library.videos[i] { same = false }
+        }
+    }
+    if same {
+        for i in 0..fresh.youtube.len() {
+            if fresh.youtube[i].id != w.library.youtube[i].id { same = false }
         }
     }
     if !same {
@@ -282,14 +327,62 @@ priv fn load_picture_frames(mut w: Worker) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// Resolve `w.current` against the library, set title and scene key, and load picture frames.
-priv fn load_wallpaper_content(mut w: Worker) needs { std.sys.Fs } {
+priv fn resolve_video_file(w: Worker, entry: sarab.Wallpaper) -> Option<str> needs { std.sys.Fs } {
+    match entry.kind {
+        .Video => {
+            let v1 = sarab.video_path(w.videos_dir, entry.key)
+            if path_exists(v1) {
+                return .Some(v1)
+            }
+            let v2 = sarab.picture_path(w.pictures_dir, entry.key)
+            if path_exists(v2) {
+                return .Some(v2)
+            }
+            .None
+        }
+        .YouTube => {
+            let cached = sarab.youtube_video_path(w.data_dir, entry.key)
+            if path_exists(cached) {
+                .Some(cached)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn fallback_to_default_scene(mut w: Worker) needs { HostSarab } {
+    w.current = sarab.default_wallpaper()
+    w.title = "Aurora Veil"
+    w.scene_key = "aurora"
+    w.picture_active = false
+    w.video_active = false
+    w.video_w = 0u32
+    w.video_h = 0u32
+    if w.targets.len() == 0u64 || w.targets[0].frame.len() == 0u64 {
+        build_targets(mut w)
+    }
+    w.dirty = true
+}
+
+/// Resolve `w.current` against the library, set title and scene key, and load picture or video content.
+priv fn load_wallpaper_content(mut w: Worker) needs { HostSarab, std.sys.Fs } {
+    HostSarab.video_close(w.host)
+    w.video_active = false
+    w.video_w = 0u32
+    w.video_h = 0u32
+    w.video_fps_num = 30u32
+    w.video_fps_den = 1u32
+
     let valid = w.library.resolve(w.current)
     if valid is .None {
         w.current = sarab.default_wallpaper()
     }
     let resolved = w.library.resolve(w.current)
     let mut_pic = false
+    let mut_vid = false
+    let vid_entry: Option<sarab.Wallpaper> = .None
     match resolved {
         .Some(entry) => {
             w.title = entry.title.clone()
@@ -302,32 +395,63 @@ priv fn load_wallpaper_content(mut w: Worker) needs { std.sys.Fs } {
                     w.scene_key = ""
                     mut_pic = true
                 }
+                .Video | .YouTube => {
+                    w.scene_key = ""
+                    mut_vid = true
+                    vid_entry = .Some(entry)
+                }
             }
         }
         .None => {
-            w.current = sarab.default_wallpaper()
-            w.title = "Aurora Veil"
-            w.scene_key = "aurora"
-            mut_pic = false
+            fallback_to_default_scene(mut w)
+            return
         }
     }
     w.picture_active = mut_pic
+    w.video_active = mut_vid
+    if !mut_vid && (w.targets.len() == 0u64 || w.targets[0].frame.len() == 0u64) {
+        build_targets(mut w)
+    }
     if mut_pic {
         if !load_picture_frames(mut w) {
-            // Broken or unsupported picture: keep the wallpaper usable with the default scene.
-            w.current = sarab.default_wallpaper()
-            w.title = "Aurora Veil"
-            w.scene_key = "aurora"
-            w.picture_active = false
-            w.dirty = true
+            fallback_to_default_scene(mut w)
             return
+        }
+    } else if mut_vid {
+        let opened = match vid_entry {
+            .Some(e) => match resolve_video_file(w, e) {
+                .Some(path) => {
+                    let bytes = std.bytes.of_str(path)
+                    HostSarab.video_open(w.host, bytes.view_of()) == 1i32
+                }
+                .None => false,
+            }
+            .None => false,
+        }
+        if !opened {
+            fallback_to_default_scene(mut w)
+            return
+        }
+        // Release unused CPU scene buffers while GPU video is active.
+        for i in 0..w.targets.len() {
+            w.targets[i].frame = Vec.new()
+            w.targets[i].scratch = Vec.new()
+            w.targets[i].has_frame = false
+        }
+        let info = Vec.filled(4u64, 0i32)
+        let info_view = info.view_of_mut()
+        if HostSarab.video_info(w.host, mut info_view) == 1i32 {
+            if info[0] > 0i32 { w.video_w = info[0].to_u32() }
+            if info[1] > 0i32 { w.video_h = info[1].to_u32() }
+            if info[2] > 0i32 { w.video_fps_num = info[2].to_u32() }
+            if info[3] > 0i32 { w.video_fps_den = info[3].to_u32() }
         }
     }
     w.dirty = true
 }
 
 /// Pick `id` when the library can show it, persist the choice and load its content.
-priv fn apply_wallpaper(mut w: Worker, id: str) needs { std.sys.Fs } {
+priv fn apply_wallpaper(mut w: Worker, id: str) needs { HostSarab, std.sys.Fs } {
     let chosen = w.library.current_or_default(id)
     w.current = chosen
     save_selection(w)
@@ -335,12 +459,12 @@ priv fn apply_wallpaper(mut w: Worker, id: str) needs { std.sys.Fs } {
     w.status_now = true
 }
 
-/// Re-read `config.json` and the pictures folder, rebuilding targets when quality changed.
+/// Re-read `config.json` and the media library, rebuilding targets when quality changed.
 priv fn reload_settings(mut w: Worker) needs { HostSarab, std.sys.Fs } {
     let old_quality = w.config.quality
     let old_user = w.config.user_paused
     w.config = sarab.decode_config(read_text_or(w.config_path, ""))
-    let _scanned = scan_pictures(mut w)
+    let _scanned = scan_media(mut w)
     let keep = w.library.current_or_default(w.current)
     if keep != w.current {
         w.current = keep
@@ -392,10 +516,24 @@ priv fn present_all(w: Worker) needs { HostSarab } {
     }
 }
 
-/// Advance the animation clock, render a scene frame when needed, present every monitor.
+/// Advance the animation clock or video decoder, render/present every monitor.
 /// Returns the monotonic time after presentation.
 priv fn render_tick(mut w: Worker) -> u64 needs { HostSarab, std.sys.Clock } {
     let t0 = mono_ns()
+    if w.video_active {
+        let vid_us = HostSarab.video_step(w.host)
+        let t1 = mono_ns()
+        if vid_us < 0i64 {
+            fallback_to_default_scene(mut w)
+            w.status_now = true
+            return t1
+        }
+        let us = vid_us.to_u64()
+        w.frame_us_avg = if w.frames == 0u64 { us } else { (w.frame_us_avg * 7u64 + us) / 8u64 }
+        w.frames += 1u64
+        w.dirty = false
+        return t1
+    }
     if !w.picture_active {
         if w.last_tick_ns == 0u64 {
             w.last_tick_ns = t0
@@ -433,13 +571,21 @@ priv fn save_status(mut w: Worker, alive: bool) needs { HostSarab, std.sys.Fs, s
     let now_ns = mono_ns()
     let now_unix = HostSarab.unix_time(w.host)
     let flags = pause_mask(w)
-    let pw: u32 = 0u32
-    let ph: u32 = 0u32
-    for i in 0..w.targets.len() {
-        if w.targets[i].primary || pw == 0u32 {
-            pw = w.targets[i].rw
-            ph = w.targets[i].rh
+    let pw: u32 = if w.video_active && w.video_w > 0u32 { w.video_w } else { 0u32 }
+    let ph: u32 = if w.video_active && w.video_h > 0u32 { w.video_h } else { 0u32 }
+    if pw == 0u32 {
+        for i in 0..w.targets.len() {
+            if w.targets[i].primary || pw == 0u32 {
+                pw = w.targets[i].rw
+                ph = w.targets[i].rh
+            }
         }
+    }
+    let reported_fps: u32 = if w.video_active && w.video_fps_num > 0u32 && w.video_fps_den > 0u32 {
+        let f = (w.video_fps_num + w.video_fps_den / 2u32) / w.video_fps_den
+        if f > 60u32 { 60u32 } else if f == 0u32 { 30u32 } else { f }
+    } else {
+        w.config.fps
     }
     let uptime = if now_ns > w.started_ns { (now_ns - w.started_ns) / 1_000_000_000u64 } else { 0u64 }
     let s = sarab.Status {
@@ -451,7 +597,7 @@ priv fn save_status(mut w: Worker, alive: bool) needs { HostSarab, std.sys.Fs, s
         user_paused: w.config.user_paused,
         pause_flags: flags,
         pause_reason: sarab.pause_reason(flags),
-        fps: w.config.fps,
+        fps: reported_fps,
         frame_us: w.frame_us_avg,
         frames: w.frames,
         monitors: w.targets.len().to_u32(),
@@ -526,9 +672,15 @@ priv fn poll_control(mut w: Worker) needs { HostSarab, std.sys.Fs } {
 // ---------------------------------------------------------------------------
 
 priv fn run_worker(mut w: Worker) needs { HostSarab, std.sys.Host } {
+    // Discard any stale control file left while the worker was offline, and resume the saved selection.
+    match try std.sys.Fs.remove(w.control_path) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    w.current = sarab.decode_selection(read_text_or(w.selection_path, ""))
     reload_settings(mut w)
     let t0 = render_tick(mut w)
-    w.next_frame_ns = t0 + frame_interval_ns(w.config.fps)
+    w.next_frame_ns = t0 + active_interval_ns(w)
     refresh_tray(w)
     w.tray_flags = pause_mask(w)
     w.tray_user = w.config.user_paused
@@ -537,13 +689,16 @@ priv fn run_worker(mut w: Worker) needs { HostSarab, std.sys.Host } {
     while w.running {
         let now = mono_ns()
         let paused_now = pause_mask(w) != 0u32
-        let interval_ns = frame_interval_ns(w.config.fps)
         let timeout_ms: u32 = 0u32
         if paused_now || w.picture_active {
             timeout_ms = PAUSED_POLL_MS
         } else if w.next_frame_ns > now {
             let wait_ns = w.next_frame_ns - now
-            let ms = (wait_ns + 999_999u64) / 1_000_000u64
+            let ms = if w.video_active {
+                if wait_ns > 1_500_000u64 { (wait_ns - 1_000_000u64) / 1_000_000u64 } else { 0u64 }
+            } else {
+                (wait_ns + 999_999u64) / 1_000_000u64
+            }
             timeout_ms = if ms > 250u64 { 250u32 } else { ms.to_u32() }
         } else {
             timeout_ms = 0u32
@@ -587,7 +742,7 @@ priv fn run_worker(mut w: Worker) needs { HostSarab, std.sys.Host } {
         }
         if w.running && t1 - w.last_scan_ns >= SCAN_PERIOD_NS {
             w.last_scan_ns = t1
-            if scan_pictures(mut w) {
+            if scan_media(mut w) {
                 let keep = w.library.current_or_default(w.current)
                 if keep != w.current {
                     w.current = keep
@@ -613,16 +768,17 @@ priv fn run_worker(mut w: Worker) needs { HostSarab, std.sys.Host } {
 
         if w.running && w.dirty {
             let t = render_tick(mut w)
-            w.next_frame_ns = t + interval_ns
+            w.next_frame_ns = t + active_interval_ns(w)
             need_present = false
-        } else if w.running && need_present {
+        } else if w.running && need_present && !w.video_active {
             present_all(w)
         }
-        if w.running && !w.dirty && !need_present {
+        if w.running && !w.dirty && (!need_present || w.video_active) {
             let t2 = mono_ns()
             if !paused && !w.picture_active && t2 >= w.next_frame_ns {
                 let t = render_tick(mut w)
-                let cand = w.next_frame_ns + interval_ns
+                let step_ns = active_interval_ns(w)
+                let cand = w.next_frame_ns + step_ns
                 // Stay on the fixed frame grid while frames keep up; when a frame
                 // overruns, render back-to-back instead of skipping a whole interval.
                 w.next_frame_ns = if t > cand { t } else { cand }
@@ -751,8 +907,11 @@ priv fn run_main() -> u8 needs { HostSarab, std.sys.Host, std.sys.Env, std.sys.F
     }
     let data = sarab.data_dir(local)
     let pictures = sarab.pictures_dir(profile)
+    let videos = sarab.videos_dir(profile)
     std.sys.Fs.make_dir_all(data) ?? ()
     std.sys.Fs.make_dir_all(pictures) ?? ()
+    std.sys.Fs.make_dir_all(videos) ?? ()
+    std.sys.Fs.make_dir_all(sarab.youtube_cache_dir(data)) ?? ()
 
     let host = HostSarab.create()
     if host == 0u64 {
@@ -762,10 +921,12 @@ priv fn run_main() -> u8 needs { HostSarab, std.sys.Host, std.sys.Env, std.sys.F
     let w = Worker {
         host: host,
         pictures_dir: pictures,
+        videos_dir: videos,
         config_path: sarab.data_file(data, sarab.CONFIG_FILE),
         selection_path: sarab.data_file(data, sarab.SELECTION_FILE),
         status_path: sarab.data_file(data, sarab.STATUS_FILE),
         control_path: sarab.data_file(data, sarab.CONTROL_FILE),
+        youtube_path: sarab.data_file(data, sarab.YOUTUBE_FILE),
         data_dir: data,
         config: sarab.Config.default(),
         library: sarab.Library.new(),
@@ -775,6 +936,11 @@ priv fn run_main() -> u8 needs { HostSarab, std.sys.Host, std.sys.Env, std.sys.F
         targets: Vec.new(),
         mon_gen: 0u32,
         picture_active: false,
+        video_active: false,
+        video_w: 0u32,
+        video_h: 0u32,
+        video_fps_num: 30u32,
+        video_fps_den: 1u32,
         dirty: false,
         status_now: true,
         clock_ns: 0u64,

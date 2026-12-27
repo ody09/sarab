@@ -1,0 +1,141 @@
+namespace sarab
+
+/// Saved YouTube wallpaper entry persisted in `youtube.json`.
+@derive(Eq, Show, std.Json)
+pub struct YouTubeEntry {
+    pub id: str = ""
+    pub title: str = ""
+    pub url: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fps: u32 = 0u32
+}
+
+@derive(std.Json)
+struct YouTubeStore {
+    pub items: Vec<YouTubeEntry> = []
+}
+
+priv fn is_yt_id_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+/// True when `s` is a valid 11-character YouTube video id (`[A-Za-z0-9_-]{11}`).
+pub fn is_youtube_id(s: view str) -> bool {
+    if s.len() != 11u64 {
+        return false
+    }
+    for i in 0..11u64 {
+        if !is_yt_id_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn take_yt_token(rest: view str) -> Option<str> {
+    if rest.len() < 11u64 {
+        return .None
+    }
+    let end: u64 = 0u64
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == 38u8 || b == 63u8 || b == 35u8 || b == 47u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            break
+        }
+        end += 1u64
+    }
+    let cand = rest[0..end]
+    if is_youtube_id(cand) {
+        .Some(cand.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn find_substr(hay: view str, needle: view str) -> Option<u64> {
+    try { .Some(hay.find(needle)?) } catch { NotFound {} => .None }
+}
+
+/// Extract a validated 11-character YouTube video id from a watch, short, shorts, live, or embed URL (or bare id).
+pub fn parse_youtube_url(raw: view str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 || trimmed.len() > 1024u64 {
+        return .None
+    }
+    if is_youtube_id(trimmed) {
+        return .Some(trimmed.clone())
+    }
+    let low = lower_ascii(trimmed)
+    let is_yt_host = low.contains("youtube.com/")
+        || low.contains("youtube-nocookie.com/")
+        || low.contains("youtu.be/")
+    if !is_yt_host {
+        return .None
+    }
+    if find_substr(low, "youtu.be/") is .Some(pos) {
+        return take_yt_token(trimmed[pos + 9u64..])
+    }
+    if find_substr(trimmed, "?v=") is .Some(pos) {
+        return take_yt_token(trimmed[pos + 3u64..])
+    }
+    if find_substr(trimmed, "&v=") is .Some(pos) {
+        return take_yt_token(trimmed[pos + 3u64..])
+    }
+    if find_substr(low, "/shorts/") is .Some(pos) {
+        return take_yt_token(trimmed[pos + 8u64..])
+    }
+    if find_substr(low, "/live/") is .Some(pos) {
+        return take_yt_token(trimmed[pos + 6u64..])
+    }
+    if find_substr(low, "/embed/") is .Some(pos) {
+        return take_yt_token(trimmed[pos + 7u64..])
+    }
+    .None
+}
+
+pub fn youtube_watch_url(id: view str) -> str {
+    "https://www.youtube.com/watch?v=${id}"
+}
+
+pub fn decode_youtube_list(text: view str) -> Vec<YouTubeEntry> {
+    let parsed = try { std.json.decode<YouTubeStore>(text)? } catch { std.json.Bad { .. } => return [] }
+    let clean: Vec<YouTubeEntry> = []
+    for item in parsed.items {
+        if is_youtube_id(item.id) {
+            let title = if item.title.len() > 0u64 { item.title.clone() } else { item.id.clone() }
+            let url = if item.url.len() > 0u64 { item.url.clone() } else { youtube_watch_url(item.id) }
+            clean.push(YouTubeEntry {
+                id: item.id.clone(),
+                title,
+                url,
+                width: item.width,
+                height: item.height,
+                fps: item.fps,
+            })
+        }
+    }
+    clean
+}
+
+pub fn encode_youtube_list(items: [YouTubeEntry]) -> str {
+    let copy: Vec<YouTubeEntry> = []
+    for i in 0..items.len() {
+        let e = items[i]
+        copy.push(YouTubeEntry {
+            id: e.id.clone(),
+            title: e.title.clone(),
+            url: e.url.clone(),
+            width: e.width,
+            height: e.height,
+            fps: e.fps,
+        })
+    }
+    let store = YouTubeStore { items: copy }
+    let raw = std.json.encode(store)
+    std.json.format_pretty(raw) ?? raw
+}

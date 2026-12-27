@@ -7,6 +7,7 @@
 ~8.1 MB private RAM while animating behind your desktop icons. Zero Electron. Zero WebView2.
 
 [![Release](https://img.shields.io/github/v/release/ody09/sarab?display_name=tag&style=flat-square&color=2dd4bf)](https://github.com/ody09/sarab/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/ody09/sarab/ci.yml?branch=main&style=flat-square&label=build)](https://github.com/ody09/sarab/actions)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a?style=flat-square)](https://github.com/ody09/sarab/releases/latest)
 [![Language](https://img.shields.io/badge/language-Blood%200.0.25-e8605b?style=flat-square)](https://github.com/anomalyco/blood)
 [![Worker RAM](https://img.shields.io/badge/worker%20RAM-~8.1%20MB%20private-14b8a6?style=flat-square)](#measured-benchmarks)
@@ -26,11 +27,13 @@
 
 ## Why Sarab?
 
-Most modern wallpaper engines bundle a Chromium/WebView2 runtime or an entire game/media framework just to sit in the background. **Sarab** splits the background engine from the settings UI so your desktop stays fast and quiet:
+Most modern wallpaper engines bundle a Chromium/WebView2 runtime or a 100+ MB media library (`libmpv`) just to run in the background. **Sarab** splits the background engine from the settings UI and uses Windows' own GPU video decoder:
 
-1. **Background Worker (`sarab.exe`)** — A tiny headless-window Win32 process (`SUBSYSTEM:WINDOWS`) linked to a minimal C desktop shim (`worker/platform/win32_host.c`). It embeds behind `SHELLDLL_DefView`, renders deterministic Q15 procedural scenes or static images, manages the system tray, and runs in **~8.1 MB private RAM** (`~16.4 MB` working set) at `Low @ 30 FPS`.
-2. **Library & Settings Manager (`sarab-manager.exe`)** — A native GPU-accelerated Blood UI (`pkg/ui` over Direct3D 12 + DirectWrite) to browse scenes/pictures, preview thumbnails, adjust quality/FPS, and inspect live worker telemetry. When you close the manager window, it uses **0 MB RAM** while the worker keeps running.
-3. **Pure Core (`core/`)** — Tested, deterministic domain logic for scenes, library catalog, configuration, atomic IPC protocol, and pixel conversion.
+1. **Background Worker (`sarab.exe`)** — A tiny headless-window Win32 process (`SUBSYSTEM:WINDOWS`) linked to a minimal C desktop shim (`worker/platform/win32_host.c` + `video_d3d11.c`).
+   - **Procedural scenes & static images:** **~8.1 MB private RAM** (`~16.4 MB` working set) at `Low @ 30 FPS`.
+   - **2K / 4K @ 60 FPS GPU Videos & YouTube:** Uses Windows Media Foundation (`IMFSourceReader` + `IMFDXGIDeviceManager`) + `ID3D11VideoProcessorBlt` + DirectComposition swapchains for hardware-accelerated playback at **~100–120 MB private RAM** and **~1–2 ms/frame** (~0–1% CPU) — nearly **3x lighter** than `libmpv`-based engines.
+2. **Library & Settings Manager (`sarab-manager.exe`)** — A native GPU-accelerated Blood UI (`pkg/ui` over Direct3D 12 + DirectWrite) to browse scenes/pictures/videos, paste YouTube URLs (`1080p` / `2K` / `4K`), adjust quality/FPS, and inspect live telemetry. Closing the window drops UI memory to **0 MB**.
+3. **Pure Core (`core/`)** — Tested, deterministic domain logic for scenes, library catalog, YouTube URL validation, configuration, and atomic IPC.
 
 ---
 
@@ -41,16 +44,19 @@ Most modern wallpaper engines bundle a Chromium/WebView2 runtime or an entire ga
 | ![Aurora Veil](assets/promo-aurora.png) | ![Dune Twilight](assets/promo-dunes.png) | ![Nebula Drift](assets/promo-nebula.png) |
 | Emerald & violet curtains over a polar ridge | Desert sun sinking behind layered dunes | Violet & teal filaments drifting across deep space |
 
-Plus support for **local static pictures** (`PNG`, `JPEG`, `WebP`, `BMP`, and first-frame `GIF`) dropped into `%USERPROFILE%\Pictures\Sarab`.
+Plus support for:
+- **Local static pictures** (`PNG`, `JPEG`, `WebP`, `BMP`, first-frame `GIF`) in `%USERPROFILE%\Pictures\Sarab`
+- **Local high-res / 60 FPS videos** (`MP4`, `MKV`, `WebM`, `MOV`, `M4V`) in `%USERPROFILE%\Videos\Sarab` (or `Pictures\Sarab`)
+- **YouTube wallpapers (`1080p` / `2K` / `4K` @ 60 FPS)** — paste any YouTube link in `Sarab Manager` (auto-fetches `yt-dlp.exe` on first use and caches the video locally for zero-stutter offline looping)
 
 ---
 
 ## Download & Quick Start (Windows 10/11 x64)
 
-1. Download **`Sarab-v0.1.0-win64.zip`** from the [**Latest Release**](https://github.com/ody09/sarab/releases/latest).
+1. Download **`Sarab-v0.2.0-win64.zip`** from the [**Latest Release**](https://github.com/ody09/sarab/releases/latest).
 2. Extract the archive anywhere (e.g. `C:\Program Files\Sarab` or `Desktop\Sarab`).
-3. Run **`sarab-manager.exe`** to open the library, pick a scene or picture, and click **Start worker** (or run **`sarab.exe`** directly to start in the system tray).
-4. Drop your own `PNG` / `JPG` / `WebP` / `BMP` / `GIF` wallpapers into **`%USERPROFILE%\Pictures\Sarab`** and click **Refresh**.
+3. Run **`sarab-manager.exe`** to open the library, pick a scene/picture/video or paste a YouTube link, and click **Start worker**.
+4. Drop images into `%USERPROFILE%\Pictures\Sarab` or videos into `%USERPROFILE%\Videos\Sarab` and click **Refresh**.
 
 > **System Tray Controls:** Right-click the Sarab tray icon for *Next wallpaper*, *Pause wallpaper*, *Open Sarab library...*, *Start with Windows*, and *Exit Sarab*.
 
@@ -76,6 +82,7 @@ Measured on Windows 11 x64 (`2560×1440`, 150% DPI) via live `status.json` telem
 | **Low @ 30 FPS** *(default)* | `scene:dunes` | `1280×720` | ~30.0 fps | ~7 ms | ~16.4 MB | **~8.1 MB** |
 | **Low @ 30 FPS** *(default)* | `scene:nebula` | `1280×720` | ~28–32 fps | 8–19 ms | ~16.4 MB | **~8.1 MB** |
 | **Low @ 30 FPS** *(default)* | `picture:*.png/jpg` | `1280×720` | static | 0 ms idle | ~17.0 MB | **~8.1 MB** |
+| **GPU Video (2K @ 60 FPS)** | `video:*.mp4` / `youtube:*` | `2560×1440` | ~60 fps | **1.2–2.2 ms** | ~101.2 MB | **~120.0 MB** |
 | **Balanced @ 30 FPS** | `scene:aurora` | `1708×960` | ~29 fps | 12–27 ms | ~19.2 MB | **~11.0 MB** |
 | **High @ 60 FPS** | `scene:aurora` | `2560×1440` | ~16 fps | ~61 ms | ~27.4 MB | **~18.7 MB** |
 
@@ -137,10 +144,11 @@ blood build manager -o dist/sarab-manager.exe
 ## Limitations & Roadmap
 
 We keep limitations transparent:
-- **Static pictures & procedural scenes only in `0.1.0`:** Video playback (`MP4`/`WebM`), animated GIFs, web/HTML wallpapers, Live2D, and Steam Workshop `.pkg` files are not supported yet.
-- **CPU software rendering:** High-resolution (`2560×1440` `High`) procedural scenes like `nebula` are CPU-intensive; the default `Low` or `Balanced` presets are recommended for daily use.
+- **No web/HTML, Live2D, or `.pkg` Workshop archives yet:** Supported formats are built-in procedural scenes, static images (`PNG`/`JPEG`/`WebP`/`BMP`/1st-frame `GIF`), local videos (`MP4`/`MKV`/`WebM`/`MOV`/`M4V`), and YouTube URLs.
+- **CPU procedural scenes vs GPU video:** Video playback (`MP4`/YouTube) runs on the GPU (`D3D11` + `Media Foundation`), while the built-in procedural scenes run on CPU (`Low`/`Balanced` recommended).
+- **YouTube codec note:** On Windows 10/11, 2K/4K YouTube streams (`VP9`/`AV1`) use the built-in Microsoft VP9/AV1 Video Extensions (installed by default on Windows 11; available free from Microsoft Store on Windows 10).
 - **Custom desktop shells:** If you run a third-party desktop shell that paints its own opaque full-screen cover window above `Progman`, Windows composites that opaque shell window over Sarab even though Sarab is correctly parented behind `SHELLDLL_DefView`.
-- **Planned next:** Hardware-decoded video wallpapers via native Windows Media Foundation + D3D11 (`mfplat` + `d3d11`, zero external DLLs) and GPU-accelerated procedural shaders.
+- **Planned next:** GPU-accelerated procedural shaders and interactive/audio-reactive presets.
 
 ---
 

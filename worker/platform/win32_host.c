@@ -8,22 +8,13 @@
 // The worker runs a single-threaded message pump through sarab_host_poll(); no
 // Win32 call here spawns threads or callbacks into Blood.
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#define UNICODE
-#define _UNICODE
-#ifndef WIN32_WINNT
-#define WIN32_WINNT 0x0A00
-#endif
-
-#include <windows.h>
+#include "sarab_host.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wtsapi32.h>
 #include <dwmapi.h>
 #include <psapi.h>
 #include <mmsystem.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -43,27 +34,6 @@
 #define QUNS_RUNNING_D3D_FULL_SCREEN 3
 #endif
 
-#define SARAB_MAX_MONITORS 16
-
-// Event bits returned by sarab_host_poll.
-#define SARAB_EV_QUIT 1u
-#define SARAB_EV_NEXT 2u
-#define SARAB_EV_TOGGLE_PAUSE 4u
-#define SARAB_EV_REEMBED 8u
-#define SARAB_EV_MONITORS 16u
-#define SARAB_EV_REPAINT 32u
-
-// Pause bits returned by sarab_host_pause_flags (bit 1 = user, owned by Blood).
-#define SARAB_PAUSE_FULLSCREEN 2u
-#define SARAB_PAUSE_BATTERY 4u
-#define SARAB_PAUSE_LOCKED 8u
-
-// Embed modes.
-#define SARAB_EMBED_PENDING 0
-#define SARAB_EMBED_RAISED 1
-#define SARAB_EMBED_CLASSIC 2
-#define SARAB_EMBED_WORKER 3
-
 #define SARAB_WM_TRAY (WM_APP + 1)
 #define SARAB_WM_WAKE (WM_APP + 2)
 
@@ -76,44 +46,6 @@
 static const wchar_t SARAB_OBSERVER_CLASS[] = L"SarabObserver.Window";
 static const wchar_t SARAB_WALL_CLASS[] = L"SarabWallpaper.Surface";
 static const wchar_t SARAB_MUTEX_NAME[] = L"Local\\SarabWorker";
-
-typedef struct SarabMon {
-    RECT rect;   // virtual-screen physical pixels
-    int primary;
-    HWND hwnd;   // wallpaper child window when embedded
-} SarabMon;
-
-typedef struct SarabHost {
-    HINSTANCE inst;
-    HANDLE mutex;
-    HICON icon;
-    HWND observer;
-    UINT msg_taskbar_created;
-    int tray_added;
-
-    uint32_t events;
-    int quit;
-    int need_reembed;
-
-    SarabMon mons[SARAB_MAX_MONITORS];
-    int mon_count;
-    uint32_t mon_gen;
-
-    int embed_mode;
-    HWND parent;
-    int raised_style; // child windows created with WS_EX_LAYERED
-
-    int session_notified;
-    int session_locked;
-    int desktop_locked;
-    int fullscreen;
-    int battery_saver;
-
-    int user_paused;
-    uint32_t pause_flags;
-    ULONGLONG state_checked_ms;
-    wchar_t tip[128];
-} SarabHost;
 
 static int g_classes_registered = 0;
 static volatile LONG g_host_count = 0;
@@ -184,6 +116,7 @@ static LRESULT CALLBACK sarab_wall_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 }
 
 static void destroy_wall_windows(SarabHost *h) {
+    sarab_video_on_monitors_rebuilt(h);
     for (int i = 0; i < SARAB_MAX_MONITORS; i++) {
         if (h->mons[i].hwnd) {
             HWND w = h->mons[i].hwnd;
@@ -893,6 +826,7 @@ __declspec(dllexport) void sarab_host_destroy(int64_t handle) {
     if (!h) {
         return;
     }
+    sarab_video_destroy_internal(h);
     destroy_wall_windows(h);
     paint_desktop_refresh(h);
     tray_remove(h);
@@ -1010,6 +944,19 @@ __declspec(dllexport) uint32_t sarab_host_monitor_generation(int64_t handle) {
     }
     recount_monitors(h);
     return h->mon_gen;
+}
+
+int sarab_host_ensure_embed(SarabHost *h) {
+    if (!h) {
+        return 0;
+    }
+    if (h->need_reembed || h->embed_mode == SARAB_EMBED_PENDING || h->mon_count <= 0 ||
+        !h->mons[0].hwnd || !IsWindow(h->mons[0].hwnd)) {
+        if (!embed(h)) {
+            return 0;
+        }
+    }
+    return (h->mon_count > 0 && h->mons[0].hwnd && IsWindow(h->mons[0].hwnd)) ? 1 : 0;
 }
 
 // Draw a packed 0x00RRGGBB (BGRA in memory) frame stretched over monitor `monitor`.

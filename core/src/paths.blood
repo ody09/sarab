@@ -4,15 +4,43 @@ namespace sarab
 pub const CONFIG_FILE: str = "config.json"
 pub const STATUS_FILE: str = "status.json"
 pub const CONTROL_FILE: str = "control.txt"
+pub const YOUTUBE_FILE: str = "youtube.json"
 
-/// Directory holding Sarab settings, status and control files.
+/// Directory holding Sarab settings, status, cache and control files.
 pub fn data_dir(local_app_data: view str) -> str {
     join_path(local_app_data, "Sarab")
 }
 
-/// Default folder scanned for user pictures.
+/// Default folder scanned for user pictures (and optionally local videos).
 pub fn pictures_dir(user_profile: view str) -> str {
     join_path(join_path(user_profile, "Pictures"), "Sarab")
+}
+
+/// Default folder scanned for local video wallpapers (`%USERPROFILE%\Videos\Sarab`).
+pub fn videos_dir(user_profile: view str) -> str {
+    join_path(join_path(user_profile, "Videos"), "Sarab")
+}
+
+/// Folder holding downloaded `yt-dlp.exe` tool under `%LOCALAPPDATA%\Sarab\bin`.
+pub fn tools_bin_dir(data: view str) -> str {
+    join_path(data, "bin")
+}
+
+pub fn yt_dlp_path(data: view str) -> str {
+    join_path(tools_bin_dir(data), "yt-dlp.exe")
+}
+
+/// Folder caching downloaded YouTube video loops under `%LOCALAPPDATA%\Sarab\cache\youtube`.
+pub fn youtube_cache_dir(data: view str) -> str {
+    join_path(join_path(data, "cache"), "youtube")
+}
+
+pub fn youtube_video_path(data: view str, id: view str) -> str {
+    join_path(youtube_cache_dir(data), "${id}.mp4")
+}
+
+pub fn youtube_thumb_path(data: view str, id: view str) -> str {
+    join_path(youtube_cache_dir(data), "${id}.jpg")
 }
 
 /// Join a directory and a leaf with a backslash, tolerating a trailing separator on `base`.
@@ -33,4 +61,8 @@ pub fn data_file(data: view str, leaf: view str) -> str {
 
 pub fn picture_path(pictures: view str, name: view str) -> str {
     join_path(pictures, name)
+}
+
+pub fn video_path(videos: view str, name: view str) -> str {
+    join_path(videos, name)
 }

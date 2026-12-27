@@ -4,9 +4,11 @@ namespace sarab
 pub enum WallpaperKind {
     Scene
     Picture
+    Video
+    YouTube
 }
 
-/// One wallpaper the library can show. `key` is a scene key (`aurora`) or a picture file name.
+/// One wallpaper the library can show. `key` is a scene key (`aurora`), a media file name, or a YouTube id.
 pub struct Wallpaper {
     pub kind: WallpaperKind
     pub key: str
@@ -23,6 +25,8 @@ pub fn Wallpaper.id(w: Wallpaper) -> str {
     match w.kind {
         .Scene => "scene:${w.key}"
         .Picture => "picture:${w.key}"
+        .Video => "video:${w.key}"
+        .YouTube => "youtube:${w.key}"
     }
 }
 
@@ -30,10 +34,13 @@ pub fn Wallpaper.is_animated(w: Wallpaper) -> bool {
     match w.kind {
         .Scene => true
         .Picture => false
+        .Video => true
+        .YouTube => true
     }
 }
 
 const PICTURE_EXTENSIONS: [str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"]
+const VIDEO_EXTENSIONS: [str; 5] = ["mp4", "m4v", "mov", "webm", "mkv"]
 
 /// Lowercase ASCII letters, leaving all other bytes untouched.
 pub fn lower_ascii(s: view str) -> str {
@@ -73,8 +80,7 @@ pub fn picture_extension(name: view str) -> Option<str> {
     .Some(lower_ascii(name[d + 1u64..]))
 }
 
-/// True when `name` is a safe, plain picture file name with a supported extension.
-pub fn is_picture_name(name: view str) -> bool {
+priv fn is_safe_media_name(name: view str, allowed_exts: [str]) -> bool {
     let n = name.len()
     if n < 5u64 || n > 200u64 {
         return false
@@ -91,8 +97,8 @@ pub fn is_picture_name(name: view str) -> bool {
         }
     }
     if picture_extension(name) is .Some(ext) {
-        for allowed in PICTURE_EXTENSIONS {
-            if ext == allowed {
+        for i in 0..allowed_exts.len() {
+            if ext == allowed_exts[i] {
                 return true
             }
         }
@@ -100,7 +106,17 @@ pub fn is_picture_name(name: view str) -> bool {
     false
 }
 
-/// Display title of a picture: its file name without the extension.
+/// True when `name` is a safe, plain picture file name with a supported extension.
+pub fn is_picture_name(name: view str) -> bool {
+    is_safe_media_name(name, PICTURE_EXTENSIONS)
+}
+
+/// True when `name` is a safe, plain video file name with a supported extension.
+pub fn is_video_name(name: view str) -> bool {
+    is_safe_media_name(name, VIDEO_EXTENSIONS)
+}
+
+/// Display title of a media file: its file name without the extension.
 pub fn picture_title(name: view str) -> str {
     let n = name.len()
     let dot: i64 = -1i64
@@ -120,7 +136,7 @@ pub fn picture_title(name: view str) -> str {
     name.clone()
 }
 
-/// Parse `scene:<key>` or `picture:<file name>`.
+/// Parse `scene:<key>`, `picture:<file>`, `video:<file>`, or `youtube:<id>`.
 pub fn parse_wallpaper_id(id: view str) -> Option<WallpaperRef> {
     if id.starts_with("scene:") {
         let key = id[6..].clone()
@@ -136,6 +152,20 @@ pub fn parse_wallpaper_id(id: view str) -> Option<WallpaperRef> {
         }
         return .Some(WallpaperRef { kind: .Picture, key: key })
     }
+    if id.starts_with("video:") {
+        let key = id[6..].clone()
+        if !is_video_name(key) {
+            return .None
+        }
+        return .Some(WallpaperRef { kind: .Video, key: key })
+    }
+    if id.starts_with("youtube:") {
+        let key = id[8..].clone()
+        if !is_youtube_id(key) {
+            return .None
+        }
+        return .Some(WallpaperRef { kind: .YouTube, key: key })
+    }
     .None
 }
 
@@ -143,26 +173,66 @@ pub fn default_wallpaper() -> str {
     "scene:aurora"
 }
 
-/// The user's known wallpapers: built-in scenes followed by pictures sorted by name.
+/// The user's known wallpapers: built-in scenes, local pictures, local videos, and saved YouTube entries.
 pub struct Library {
     pub pictures: Vec<str>
+    pub videos: Vec<str>
+    pub youtube: Vec<YouTubeEntry>
 }
 
 pub fn Library.new() -> Library {
-    Library { pictures: Vec.new() }
+    Library { pictures: Vec.new(), videos: Vec.new(), youtube: Vec.new() }
 }
 
-/// Build a library from a directory listing; invalid file names are ignored.
+/// Build a library from a picture directory listing; invalid file names are ignored.
 pub fn Library.from_names(names: [str]) -> Library {
-    let clean: Vec<str> = []
-    for i in 0..names.len() {
-        let n = names[i]
-        if is_picture_name(n) {
-            clean.push(n.clone())
+    Library.from_media(names, [], [])
+}
+
+/// Build a library from pictures, videos, and YouTube entries; sorts files case-insensitively and deduplicates.
+pub fn Library.from_media(pic_names: [str], vid_names: [str], yt_items: [YouTubeEntry]) -> Library {
+    let clean_pics: Vec<str> = []
+    for i in 0..pic_names.len() {
+        let n = pic_names[i]
+        if is_picture_name(n) && !clean_pics.contains(n) {
+            clean_pics.push(n.clone())
         }
     }
-    clean.sort_by({ a, b => compare_names_ci(a, b) })
-    Library { pictures: clean }
+    clean_pics.sort_by({ a, b => compare_names_ci(a, b) })
+
+    let clean_vids: Vec<str> = []
+    for i in 0..vid_names.len() {
+        let n = vid_names[i]
+        if is_video_name(n) && !clean_vids.contains(n) {
+            clean_vids.push(n.clone())
+        }
+    }
+    clean_vids.sort_by({ a, b => compare_names_ci(a, b) })
+
+    let clean_yt: Vec<YouTubeEntry> = []
+    for i in 0..yt_items.len() {
+        let e = yt_items[i]
+        if is_youtube_id(e.id) {
+            let dup = false
+            for j in 0..clean_yt.len() {
+                if clean_yt[j].id == e.id {
+                    dup = true
+                }
+            }
+            if !dup {
+                clean_yt.push(YouTubeEntry {
+                    id: e.id.clone(),
+                    title: if e.title.len() > 0u64 { e.title.clone() } else { e.id.clone() },
+                    url: if e.url.len() > 0u64 { e.url.clone() } else { youtube_watch_url(e.id) },
+                    width: e.width,
+                    height: e.height,
+                    fps: e.fps,
+                })
+            }
+        }
+    }
+
+    Library { pictures: clean_pics, videos: clean_vids, youtube: clean_yt }
 }
 
 /// Case-insensitive comparison on lowercase ASCII names, with a case-sensitive tie break.
@@ -187,10 +257,16 @@ pub fn Library.entries(lib: Library) -> Vec<Wallpaper> {
     for name in lib.pictures {
         out.push(Wallpaper { kind: .Picture, key: name.clone(), title: picture_title(name) })
     }
+    for name in lib.videos {
+        out.push(Wallpaper { kind: .Video, key: name.clone(), title: picture_title(name) })
+    }
+    for yt in lib.youtube {
+        out.push(Wallpaper { kind: .YouTube, key: yt.id.clone(), title: yt.title.clone() })
+    }
     out
 }
 
-/// Find an entry by full wallpaper id; pictures must be present in the library.
+/// Find an entry by full wallpaper id; media/YouTube entries must be present in the library.
 pub fn Library.resolve(lib: Library, id: view str) -> Option<Wallpaper> {
     let parsed = parse_wallpaper_id(id)?
     match parsed.kind {
@@ -204,6 +280,24 @@ pub fn Library.resolve(lib: Library, id: view str) -> Option<Wallpaper> {
                     let key: str = name.clone()
                     let title = picture_title(name)
                     return .Some(Wallpaper { kind: .Picture, key: key, title: title })
+                }
+            }
+            .None
+        }
+        .Video => {
+            for name in lib.videos {
+                if name == parsed.key {
+                    let key: str = name.clone()
+                    let title = picture_title(name)
+                    return .Some(Wallpaper { kind: .Video, key: key, title: title })
+                }
+            }
+            .None
+        }
+        .YouTube => {
+            for yt in lib.youtube {
+                if yt.id == parsed.key {
+                    return .Some(Wallpaper { kind: .YouTube, key: yt.id.clone(), title: yt.title.clone() })
                 }
             }
             .None

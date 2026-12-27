@@ -1,6 +1,6 @@
 namespace sarab.worker
 
-/// Low-level C ABI implemented in `platform/win32_host.c`.
+/// Low-level C ABI implemented in `platform/win32_host.c` and `platform/video_d3d11.c`.
 extern service HostSarab {
     fn create() -> u64 = "sarab_host_create"
     fn destroy(h: u64) = "sarab_host_destroy"
@@ -21,6 +21,11 @@ extern service HostSarab {
     fn unix_time(h: u64) -> u64 = "sarab_host_unix_time"
     fn pid(h: u64) -> u32 = "sarab_host_pid"
     fn probe_info(h: u64, mut buf: [u8]) -> i32 = "sarab_host_probe_info"
+
+    fn video_open(h: u64, path: [u8]) -> i32 = "sarab_video_open"
+    fn video_close(h: u64) = "sarab_video_close"
+    fn video_step(h: u64) -> i64 = "sarab_video_step"
+    fn video_info(h: u64, @ptr mut out: [i32]) -> i32 = "sarab_video_info"
 }
 
 /// Event bits returned by `HostSarab.poll`.

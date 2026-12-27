@@ -102,3 +102,22 @@ test "catalog: next_id walks the library in order and wraps" {
     assert none.next_id("scene:nebula") == "scene:aurora"
     assert none.next_id("anything") == "scene:dunes"
 }
+
+test "catalog: videos and youtube entries parse, sort and resolve" {
+    assert is_video_name("loop-2k.mp4") && is_video_name("Clip.WEBM") && is_video_name("a.mkv") && is_video_name("b.mov") && is_video_name("c.m4v")
+    assert !is_video_name("clip.exe") && !is_video_name("../bad.mp4")
+    assert parse_wallpaper_id("video:loop-2k.mp4") == .Some(WallpaperRef { kind: .Video, key: "loop-2k.mp4" })
+    assert parse_wallpaper_id("youtube:LXb3EKWsInQ") == .Some(WallpaperRef { kind: .YouTube, key: "LXb3EKWsInQ" })
+    assert parse_wallpaper_id("youtube:short") is .None
+
+    let yt = [YouTubeEntry { id: "LXb3EKWsInQ", title: "Costa Rica 2K", url: "https://www.youtube.com/watch?v=LXb3EKWsInQ", width: 2560u32, height: 1440u32, fps: 60u32 }]
+    let lib = Library.from_media(["one.png"], ["b.mp4", "A.mkv"], yt)
+    let entries = lib.entries()
+    assert entries.len() == 7u64
+    assert entries[4].id() == "video:A.mkv" && entries[4].is_animated()
+    assert entries[5].id() == "video:b.mp4"
+    assert entries[6].id() == "youtube:LXb3EKWsInQ" && entries[6].title == "Costa Rica 2K" && entries[6].is_animated()
+    assert lib.contains("video:A.mkv") && lib.contains("youtube:LXb3EKWsInQ")
+    assert lib.next_id("picture:one.png") == "video:A.mkv"
+    assert lib.next_id("youtube:LXb3EKWsInQ") == "scene:aurora"
+}

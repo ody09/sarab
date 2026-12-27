@@ -1,0 +1,41 @@
+/// Unit tests for YouTube URL parsing, ID validation and JSON store round-trips.
+namespace sarab
+
+test "youtube: id validation" {
+    assert is_youtube_id("LXb3EKWsInQ")
+    assert is_youtube_id("dQw4w9WgXcQ")
+    assert is_youtube_id("a_B-1234567")
+    assert !is_youtube_id("short")
+    assert !is_youtube_id("too_long_1234")
+    assert !is_youtube_id("bad!char123")
+}
+
+test "youtube: parse_youtube_url supports watch, short, shorts, live, embed and bare ids" {
+    assert parse_youtube_url("https://www.youtube.com/watch?v=LXb3EKWsInQ") == .Some("LXb3EKWsInQ")
+    assert parse_youtube_url("https://www.youtube.com/watch?list=PL123&v=LXb3EKWsInQ&t=42s") == .Some("LXb3EKWsInQ")
+    assert parse_youtube_url("https://youtu.be/LXb3EKWsInQ?si=abc123") == .Some("LXb3EKWsInQ")
+    assert parse_youtube_url("https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share") == .Some("dQw4w9WgXcQ")
+    assert parse_youtube_url("https://www.youtube.com/live/dQw4w9WgXcQ") == .Some("dQw4w9WgXcQ")
+    assert parse_youtube_url("https://www.youtube.com/embed/dQw4w9WgXcQ") == .Some("dQw4w9WgXcQ")
+    assert parse_youtube_url("  LXb3EKWsInQ  ") == .Some("LXb3EKWsInQ")
+    assert parse_youtube_url("https://vimeo.com/123456789") is .None
+    assert parse_youtube_url("https://youtube.com/watch?v=bad") is .None
+    assert parse_youtube_url("") is .None
+}
+
+test "youtube: encode and decode list round-trip drops invalid entries" {
+    let items = [
+        YouTubeEntry { id: "LXb3EKWsInQ", title: "Costa Rica 4K", url: "https://www.youtube.com/watch?v=LXb3EKWsInQ", width: 2560u32, height: 1440u32, fps: 60u32 },
+        YouTubeEntry { id: "bad", title: "Invalid", url: "", width: 0u32, height: 0u32, fps: 0u32 },
+    ]
+    let json = encode_youtube_list(items)
+    let out = decode_youtube_list(json)
+    assert out.len() == 1u64
+    assert out[0].id == "LXb3EKWsInQ"
+    assert out[0].title == "Costa Rica 4K"
+    assert out[0].width == 2560u32 && out[0].height == 1440u32 && out[0].fps == 60u32
+    let ps_json = "{\r\n  \"items\": [\r\n    {\r\n      \"id\": \"AKfsikEXZHM\",\r\n      \"width\": 2560,\r\n      \"fps\": 60,\r\n      \"height\": 1440,\r\n      \"title\": \"Galaxy Eye Anime Girl 4k Live Wallpaper\",\r\n      \"url\": \"https://www.youtube.com/watch?v=AKfsikEXZHM\"\r\n    }\r\n  ]\r\n}\r\n"
+    let ps_out = decode_youtube_list(ps_json)
+    assert ps_out.len() == 1u64 && ps_out[0].id == "AKfsikEXZHM" && ps_out[0].width == 2560u32
+    assert decode_youtube_list("not json").len() == 0u64
+}
