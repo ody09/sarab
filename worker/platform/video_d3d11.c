@@ -12,9 +12,11 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <winhttp.h>
 
 // ---------------------------------------------------------------------------
 // Pure C23 DirectComposition COM vtables (exact x86_64-pc-windows-msvc layout)
@@ -99,6 +101,30 @@ typedef struct SarabVideoTarget {
     ID3D11Texture2D *out_tex[2];
 } SarabVideoTarget;
 
+#define SARAB_DEC_Q_CAP 8
+#define SARAB_PRECACHE_MAX_BYTES (150ULL * 1024ULL * 1024ULL)
+#define SARAB_PREROLL_LEAD_100NS 45000000LL
+
+typedef struct SarabVideoFormat {
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    uint32_t stride;
+    int is_nv12;
+} SarabVideoFormat;
+
+typedef struct SarabDecSlot {
+    IMFSample *sample;
+    SarabVideoFormat format;
+} SarabDecSlot;
+
+typedef struct SarabReader {
+    IMFSourceReader *source;
+    SarabVideoFormat format;
+    LONGLONG duration;
+} SarabReader;
+
 struct SarabVideo {
     int com_init;
     int mf_init;
@@ -112,15 +138,24 @@ struct SarabVideo {
 
     UINT dxgi_token;
     IMFDXGIDeviceManager *dxgi_mgr;
-    IMFSourceReader *reader;
+    SarabReader reader;
     wchar_t *last_wurl;
+    wchar_t *precache_wpath;
+    wchar_t *ffmpeg_wpath;
 
-    uint32_t vid_w;
-    uint32_t vid_h;
-    uint32_t fps_num;
-    uint32_t fps_den;
-    uint32_t stride;
-    int is_nv12;
+    CRITICAL_SECTION q_lock;
+    int q_lock_init;
+    HANDLE q_space_ev;
+    HANDLE decode_thread;
+    volatile LONG stop_decode;
+    SarabDecSlot q[SARAB_DEC_Q_CAP];
+    int q_head;
+    int q_count;
+
+    HANDLE precache_thread;
+    volatile LONG stop_precache;
+    volatile LONG precache_ready;
+    SarabVideoFormat presented_format;
     int active;
     int has_first_frame;
 
@@ -139,6 +174,17 @@ struct SarabVideo {
     SarabVideoTarget targets[SARAB_MAX_MONITORS];
     LARGE_INTEGER qpc_freq;
 };
+
+static wchar_t *utf8_to_wide_dup(const uint8_t *s, uint64_t n) {
+    if (!s || n == 0) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)n, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t *w = (wchar_t *)calloc((size_t)wlen + 1u, sizeof(wchar_t));
+    if (!w) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)n, w, wlen);
+    w[wlen] = 0;
+    return w;
+}
 
 #define SAFE_RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 
@@ -208,31 +254,52 @@ static void release_upload_tex(SarabVideo *v) {
     v->upload_fmt = DXGI_FORMAT_UNKNOWN;
 }
 
-static void close_reader_only(SarabVideo *v) {
+static void stop_reader_workers(SarabVideo *v) {
     if (!v) return;
-    if (v->reader) {
-        IMFSourceReader_Release(v->reader);
-        v->reader = NULL;
+    InterlockedExchange(&v->stop_decode, 1);
+    InterlockedExchange(&v->stop_precache, 1);
+    if (v->q_space_ev) {
+        SetEvent(v->q_space_ev);
     }
-    release_vp(v);
-    release_upload_tex(v);
-    v->vid_w = 0;
-    v->vid_h = 0;
-    v->fps_num = 30;
-    v->fps_den = 1;
-    v->stride = 0;
-    v->is_nv12 = 0;
-    v->active = 0;
-    v->has_first_frame = 0;
+    if (v->decode_thread) {
+        WaitForSingleObject(v->decode_thread, INFINITE);
+        CloseHandle(v->decode_thread);
+        v->decode_thread = NULL;
+    }
+    if (v->precache_thread) {
+        WaitForSingleObject(v->precache_thread, INFINITE);
+        CloseHandle(v->precache_thread);
+        v->precache_thread = NULL;
+    }
+    if (v->q_lock_init) {
+        EnterCriticalSection(&v->q_lock);
+        while (v->q_count > 0) {
+            IMFSample *s = v->q[v->q_head].sample;
+            v->q[v->q_head].sample = NULL;
+            v->q_head = (v->q_head + 1) % SARAB_DEC_Q_CAP;
+            v->q_count--;
+            if (s) IMFSample_Release(s);
+        }
+        LeaveCriticalSection(&v->q_lock);
+    }
 }
 
 static void close_reader(SarabVideo *v) {
     if (!v) return;
-    close_reader_only(v);
-    if (v->last_wurl) {
-        free(v->last_wurl);
-        v->last_wurl = NULL;
-    }
+    stop_reader_workers(v);
+    SAFE_RELEASE(v->reader.source);
+    release_vp(v);
+    release_upload_tex(v);
+    v->presented_format = (SarabVideoFormat){0};
+    v->active = 0;
+    v->has_first_frame = 0;
+    free(v->last_wurl);
+    free(v->precache_wpath);
+    free(v->ffmpeg_wpath);
+    v->last_wurl = NULL;
+    v->precache_wpath = NULL;
+    v->ffmpeg_wpath = NULL;
+    InterlockedExchange(&v->precache_ready, 0);
 }
 
 void sarab_video_on_monitors_rebuilt(SarabHost *h) {
@@ -247,6 +314,14 @@ void sarab_video_destroy_internal(SarabHost *h) {
     h->video = NULL;
     close_reader(v);
     release_all_targets(v);
+    if (v->q_space_ev) {
+        CloseHandle(v->q_space_ev);
+        v->q_space_ev = NULL;
+    }
+    if (v->q_lock_init) {
+        DeleteCriticalSection(&v->q_lock);
+        v->q_lock_init = 0;
+    }
     if (v->dxgi_mgr) {
         IMFDXGIDeviceManager_Release(v->dxgi_mgr);
         v->dxgi_mgr = NULL;
@@ -460,48 +535,45 @@ static int ensure_video_processor(SarabVideo *v, uint32_t in_w, uint32_t in_h, i
     return 1;
 }
 
-static int configure_reader_type(SarabVideo *v, const GUID *subtype, int is_nv12) {
-    IMFMediaType *mt = NULL;
-    if (FAILED(MFCreateMediaType(&mt)) || !mt) return 0;
-    IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-    IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, subtype);
-    HRESULT hr = IMFSourceReader_SetCurrentMediaType(v->reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, mt);
-    IMFMediaType_Release(mt);
-    if (FAILED(hr)) return 0;
-
-    IMFMediaType *cur = NULL;
-    if (FAILED(IMFSourceReader_GetCurrentMediaType(v->reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) || !cur) {
+static int read_reader_format(IMFSourceReader *reader, SarabVideoFormat *format) {
+    IMFMediaType *type = NULL;
+    if (FAILED(IMFSourceReader_GetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &type))) {
         return 0;
     }
-    UINT64 sz = 0;
-    if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_SIZE, &sz))) {
-        v->vid_w = (uint32_t)(sz >> 32);
-        v->vid_h = (uint32_t)(sz & 0xFFFFFFFFu);
-    }
-    UINT64 rate = 0;
-    if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_RATE, &rate))) {
-        uint32_t num = (uint32_t)(rate >> 32);
-        uint32_t den = (uint32_t)(rate & 0xFFFFFFFFu);
-        if (num > 0 && den > 0) {
-            v->fps_num = num;
-            v->fps_den = den;
-        }
-    }
-    UINT32 st = 0;
-    if (SUCCEEDED(IMFMediaType_GetUINT32(cur, &MF_MT_DEFAULT_STRIDE, &st))) {
-        v->stride = st;
-    } else {
-        v->stride = is_nv12 ? v->vid_w : v->vid_w * 4u;
-    }
-    v->is_nv12 = is_nv12;
-    IMFMediaType_Release(cur);
-    return (v->vid_w > 0 && v->vid_h > 0) ? 1 : 0;
+
+    UINT64 size = 0, rate = 0;
+    UINT32 stride = 0;
+    GUID subtype = GUID_NULL;
+    IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &size);
+    IMFMediaType_GetUINT64(type, &MF_MT_FRAME_RATE, &rate);
+    IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride);
+    IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype);
+    IMFMediaType_Release(type);
+
+    uint32_t width = (uint32_t)(size >> 32);
+    uint32_t height = (uint32_t)size;
+    if (!width || !height) return 0;
+
+    int nv12 = IsEqualGUID(&subtype, &MFVideoFormat_NV12);
+    uint32_t num = (uint32_t)(rate >> 32), den = (uint32_t)rate;
+    *format = (SarabVideoFormat){
+        width, height, num && den ? num : 30, num && den ? den : 1,
+        stride ? stride : (nv12 ? width : width * 4u), nv12
+    };
+    return 1;
 }
 
-static int open_reader_wurl(SarabVideo *v, const wchar_t *wpath) {
-    close_reader_only(v);
-    release_all_targets(v);
+static int set_reader_type(IMFSourceReader *reader, const GUID *subtype) {
+    IMFMediaType *req = NULL;
+    if (FAILED(MFCreateMediaType(&req))) return 0;
+    IMFMediaType_SetGUID(req, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(req, &MF_MT_SUBTYPE, subtype);
+    HRESULT hr = IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, req);
+    IMFMediaType_Release(req);
+    return SUCCEEDED(hr);
+}
 
+static int create_reader(SarabVideo *v, const wchar_t *path, SarabReader *out) {
     IMFAttributes *attrs = NULL;
     MFCreateAttributes(&attrs, 4);
     if (attrs) {
@@ -509,46 +581,348 @@ static int open_reader_wurl(SarabVideo *v, const wchar_t *wpath) {
         IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
         IMFAttributes_SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
     }
+    SarabReader reader = {0};
+    HRESULT hr = MFCreateSourceReaderFromURL(path, attrs, &reader.source);
+    SAFE_RELEASE(attrs);
+    if (FAILED(hr) || !reader.source) return 0;
 
-    HRESULT hr = MFCreateSourceReaderFromURL(wpath, attrs, &v->reader);
-    if (attrs) IMFAttributes_Release(attrs);
-    if (FAILED(hr) || !v->reader) {
-        close_reader_only(v);
+    if ((!set_reader_type(reader.source, &MFVideoFormat_NV12) && !set_reader_type(reader.source, &MFVideoFormat_RGB32)) ||
+        !read_reader_format(reader.source, &reader.format)) {
+        SAFE_RELEASE(reader.source);
         return 0;
     }
 
-    // Prefer NV12 native hardware decoder output; fall back to RGB32 if needed.
-    if (!configure_reader_type(v, &MFVideoFormat_NV12, 1) &&
-        !configure_reader_type(v, &MFVideoFormat_RGB32, 0)) {
-        close_reader_only(v);
-        return 0;
+    PROPVARIANT duration;
+    PropVariantInit(&duration);
+    if (SUCCEEDED(IMFSourceReader_GetPresentationAttribute(reader.source, (DWORD)MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &duration))) {
+        if (duration.vt == VT_UI8) reader.duration = (LONGLONG)duration.uhVal.QuadPart;
+        else if (duration.vt == VT_I8) reader.duration = duration.hVal.QuadPart;
     }
-
-    v->active = 1;
+    PropVariantClear(&duration);
+    *out = reader;
     return 1;
 }
 
-__declspec(dllexport) int32_t sarab_video_open(int64_t handle, const uint8_t *path_utf8, uint64_t path_len) {
+static HRESULT read_video_sample(SarabReader *reader, IMFSample **sample, DWORD *flags, LONGLONG *time) {
+    HRESULT hr = IMFSourceReader_ReadSample(reader->source, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                                            0, NULL, flags, time, sample);
+    if (SUCCEEDED(hr) && (*flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)) {
+        if (!read_reader_format(reader->source, &reader->format)) return E_FAIL;
+    }
+    return hr;
+}
+
+static int remux_cache(SarabVideo *v, const wchar_t *input, const wchar_t *output) {
+    size_t length = wcslen(v->ffmpeg_wpath) + wcslen(input) + wcslen(output) + 192u;
+    wchar_t *command = calloc(length, sizeof(wchar_t));
+    if (!command) return 0;
+    swprintf(command, length, L"\"%ls\" -nostdin -loglevel quiet -y -protocol_whitelist file -i \"%ls\" "
+             L"-map 0:v:0 -map 0:a? -c copy -movflags +faststart -f mp4 \"%ls\"",
+             v->ffmpeg_wpath, input, output);
+    STARTUPINFOW startup = { .cb = sizeof(startup) };
+    PROCESS_INFORMATION process = {0};
+    BOOL started = CreateProcessW(v->ffmpeg_wpath, command, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                                  NULL, NULL, &startup, &process);
+    free(command);
+    if (!started) return 0;
+    CloseHandle(process.hThread);
+    DWORD exit_code = 1;
+    ULONGLONG deadline = GetTickCount64() + 15000;
+    for (;;) {
+        DWORD wait = WaitForSingleObject(process.hProcess, 50);
+        if (wait == WAIT_OBJECT_0) {
+            GetExitCodeProcess(process.hProcess, &exit_code);
+            break;
+        }
+        if (wait != WAIT_TIMEOUT || GetTickCount64() >= deadline ||
+            InterlockedCompareExchange(&v->stop_precache, 0, 0) != 0) {
+            TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, INFINITE);
+            break;
+        }
+    }
+    CloseHandle(process.hProcess);
+    return exit_code == 0;
+}
+
+static int publish_cache(SarabVideo *v, const wchar_t *raw) {
+    const wchar_t *file = raw;
+    wchar_t *converted = NULL;
+    if (v->ffmpeg_wpath) {
+        size_t length = wcslen(v->precache_wpath) + 8u;
+        converted = calloc(length, sizeof(wchar_t));
+        if (converted) {
+            swprintf(converted, length, L"%ls.remux", v->precache_wpath);
+            if (remux_cache(v, raw, converted)) file = converted;
+        }
+    }
+    int published = InterlockedCompareExchange(&v->stop_precache, 0, 0) == 0 &&
+        MoveFileExW(file, v->precache_wpath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (converted) DeleteFileW(converted);
+    free(converted);
+    DeleteFileW(raw);
+    return published;
+}
+
+static DWORD WINAPI precache_thread_proc(LPVOID arg) {
+    SarabVideo *v = (SarabVideo *)arg;
+    URL_COMPONENTS url = {0};
+    url.dwStructSize = sizeof(url);
+    url.dwHostNameLength = 1;
+    url.dwUrlPathLength = 1;
+    url.dwExtraInfoLength = 1;
+    if (!WinHttpCrackUrl(v->last_wurl, 0, 0, &url)) return 0;
+
+    wchar_t *host = calloc((size_t)url.dwHostNameLength + 1u, sizeof(wchar_t));
+    size_t path_size = (size_t)url.dwUrlPathLength + url.dwExtraInfoLength + 2u;
+    wchar_t *path = calloc(path_size, sizeof(wchar_t));
+    HINTERNET session = NULL, connection = NULL, request = NULL;
+    if (!host || !path) goto done;
+    wmemcpy(host, url.lpszHostName, url.dwHostNameLength);
+
+    // Keep the query string, which carries the signature on media URLs.
+    swprintf(path, path_size, L"%.*ls%.*ls",
+             url.dwUrlPathLength ? (int)url.dwUrlPathLength : 1, url.dwUrlPathLength ? url.lpszUrlPath : L"/",
+             (int)url.dwExtraInfoLength, url.lpszExtraInfo ? url.lpszExtraInfo : L"");
+    wchar_t *fragment = wcschr(path, L'#');
+    if (fragment) *fragment = 0;
+
+    session = WinHttpOpen(L"Sarab/0.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session || !WinHttpSetTimeouts(session, 3000, 3000, 3000, 3000)) goto done;
+    connection = WinHttpConnect(session, host, url.nPort, 0);
+    if (!connection) goto done;
+    DWORD flags = url.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    request = WinHttpOpenRequest(connection, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!request || !WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request, NULL)) goto done;
+
+    DWORD status = 0, status_size = sizeof(status);
+    ULONGLONG length = 0;
+    DWORD length_size = sizeof(length);
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &status_size, NULL) ||
+        status != 200 ||
+        !WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64, NULL, &length, &length_size, NULL) ||
+        length == 0 || length > SARAB_PRECACHE_MAX_BYTES) goto done;
+
+    size_t tmp_size = wcslen(v->precache_wpath) + 5u;
+    wchar_t *tmp = calloc(tmp_size, sizeof(wchar_t));
+    if (!tmp) goto done;
+    swprintf(tmp, tmp_size, L"%ls.tmp", v->precache_wpath);
+    HANDLE file = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        BYTE buffer[65536];
+        ULONGLONG total = 0;
+        while (total < length && InterlockedCompareExchange(&v->stop_precache, 0, 0) == 0) {
+            DWORD got = 0, written = 0;
+            if (!WinHttpReadData(request, buffer, sizeof(buffer), &got) || got == 0 ||
+                got > length - total || !WriteFile(file, buffer, got, &written, NULL) || written != got) break;
+            total += got;
+        }
+        CloseHandle(file);
+        if (total == length && InterlockedCompareExchange(&v->stop_precache, 0, 0) == 0 && publish_cache(v, tmp)) {
+            InterlockedExchange(&v->precache_ready, 1);
+        } else {
+            DeleteFileW(tmp);
+        }
+    }
+    free(tmp);
+
+done:
+    if (request) WinHttpCloseHandle(request);
+    if (connection) WinHttpCloseHandle(connection);
+    if (session) WinHttpCloseHandle(session);
+    free(path);
+    free(host);
+    return 0;
+}
+
+typedef struct SarabPreroll {
+    SarabVideo *video;
+    const wchar_t *path;
+    SarabReader reader;
+    IMFSample *sample;
+    LONGLONG time;
+    DWORD flags;
+} SarabPreroll;
+
+static DWORD WINAPI preroll_thread_proc(LPVOID arg) {
+    SarabPreroll *job = (SarabPreroll *)arg;
+    if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) return 0;
+    if (create_reader(job->video, job->path, &job->reader)) {
+        while (InterlockedCompareExchange(&job->video->stop_decode, 0, 0) == 0) {
+            HRESULT hr = read_video_sample(&job->reader, &job->sample, &job->flags, &job->time);
+            if (FAILED(hr) || (job->flags & MF_SOURCE_READERF_ERROR)) SAFE_RELEASE(job->sample);
+            if (job->sample || FAILED(hr) || (job->flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR))) break;
+        }
+    }
+    CoUninitialize();
+    return 0;
+}
+
+static DWORD WINAPI decode_thread_proc(LPVOID arg) {
+    SarabVideo *v = (SarabVideo *)arg;
+    if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) return 0;
+
+    HANDLE preroll = NULL;
+    SarabPreroll job = {0};
+    const wchar_t *active_path = v->last_wurl;
+    const wchar_t *attempted_path = NULL;
+    int restart = 0, started = 0;
+    LONGLONG last_time = 0;
+
+    while (InterlockedCompareExchange(&v->stop_decode, 0, 0) == 0) {
+        EnterCriticalSection(&v->q_lock);
+        int full = v->q_count == SARAB_DEC_Q_CAP;
+        LeaveCriticalSection(&v->q_lock);
+        if (full) {
+            WaitForSingleObject(v->q_space_ev, 20);
+            continue;
+        }
+
+        IMFSample *sample = NULL;
+        DWORD flags = 0;
+        LONGLONG time = 0;
+        HRESULT hr = S_OK;
+        const wchar_t *next_path = InterlockedCompareExchange(&v->precache_ready, 0, 0) ?
+                                   v->precache_wpath : active_path;
+
+        if (preroll && WaitForSingleObject(preroll, 0) == WAIT_OBJECT_0 && (restart || !job.sample)) {
+            CloseHandle(preroll);
+            preroll = NULL;
+            if (job.sample) {
+                SAFE_RELEASE(v->reader.source);
+                v->reader = job.reader;
+                job.reader.source = NULL;
+                active_path = job.path;
+                sample = job.sample;
+                job.sample = NULL;
+                time = job.time;
+                flags = job.flags;
+            }
+            SAFE_RELEASE(job.reader.source);
+        }
+
+        if (!preroll && next_path != attempted_path &&
+            (next_path != active_path || (started && !restart && v->reader.duration > 0 &&
+             last_time >= v->reader.duration - SARAB_PREROLL_LEAD_100NS))) {
+            attempted_path = next_path;
+            job = (SarabPreroll){ .video = v, .path = next_path };
+            // Prepare a cached reader even when the remote container has yielded no frames.
+            preroll = CreateThread(NULL, 0, preroll_thread_proc, &job, 0, NULL);
+        }
+
+        if (restart) {
+            if (started && !preroll) attempted_path = NULL;
+            started = 0;
+            if (!sample) {
+                PROPVARIANT position;
+                PropVariantInit(&position);
+                position.vt = VT_I8;
+                position.hVal.QuadPart = 0;
+                hr = IMFSourceReader_SetCurrentPosition(v->reader.source, &GUID_NULL, &position);
+                if (FAILED(hr)) {
+                    SarabReader reopened;
+                    if (create_reader(v, active_path, &reopened)) {
+                        SAFE_RELEASE(v->reader.source);
+                        v->reader = reopened;
+                        hr = S_OK;
+                    }
+                }
+                if (FAILED(hr)) {
+                    Sleep(15);
+                    continue;
+                }
+            }
+        }
+
+        if (!sample) hr = read_video_sample(&v->reader, &sample, &flags, &time);
+        restart = SUCCEEDED(hr) && (flags & MF_SOURCE_READERF_ENDOFSTREAM);
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
+            restart = next_path != active_path;
+            SAFE_RELEASE(sample);
+            Sleep(15);
+            continue;
+        }
+        if (!sample) {
+            if (restart) Sleep(1);
+            continue;
+        }
+
+        started = 1;
+        last_time = time;
+        EnterCriticalSection(&v->q_lock);
+        int tail = (v->q_head + v->q_count) % SARAB_DEC_Q_CAP;
+        v->q[tail] = (SarabDecSlot){ sample, v->reader.format };
+        v->q_count++;
+        LeaveCriticalSection(&v->q_lock);
+    }
+
+    if (preroll) {
+        WaitForSingleObject(preroll, INFINITE);
+        CloseHandle(preroll);
+        SAFE_RELEASE(job.sample);
+        SAFE_RELEASE(job.reader.source);
+    }
+    CoUninitialize();
+    return 0;
+}
+__declspec(dllexport) int32_t sarab_video_open_stream_with_remux(
+    int64_t handle, const uint8_t *path_utf8, uint64_t path_len,
+    const uint8_t *cache_utf8, uint64_t cache_len, const uint8_t *ffmpeg_utf8, uint64_t ffmpeg_len) {
     SarabHost *h = (SarabHost *)(intptr_t)handle;
     if (!h || !path_utf8 || path_len == 0) return 0;
 
     SarabVideo *v = ensure_device(h);
     if (!v) return 0;
+    if (!v->q_lock_init) {
+        InitializeCriticalSection(&v->q_lock);
+        v->q_lock_init = 1;
+    }
+    if (!v->q_space_ev) {
+        v->q_space_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!v->q_space_ev) return 0;
+    }
     close_reader(v);
+    release_all_targets(v);
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, NULL, 0);
-    if (wlen <= 0) return 0;
-    wchar_t *wpath = (wchar_t *)calloc((size_t)wlen + 1u, sizeof(wchar_t));
+    wchar_t *wpath = utf8_to_wide_dup(path_utf8, path_len);
     if (!wpath) return 0;
-    MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, wpath, wlen);
-    wpath[wlen] = 0;
 
-    if (!open_reader_wurl(v, wpath)) {
+    if (!create_reader(v, wpath, &v->reader)) {
         free(wpath);
         return 0;
     }
     v->last_wurl = wpath;
+    v->presented_format = v->reader.format;
+
+    if (cache_utf8 && cache_len > 0 &&
+        (wcsncmp(wpath, L"http://", 7) == 0 || wcsncmp(wpath, L"https://", 8) == 0)) {
+        v->precache_wpath = utf8_to_wide_dup(cache_utf8, cache_len);
+        if (v->precache_wpath) {
+            v->ffmpeg_wpath = utf8_to_wide_dup(ffmpeg_utf8, ffmpeg_len);
+            InterlockedExchange(&v->stop_precache, 0);
+            v->precache_thread = CreateThread(NULL, 0, precache_thread_proc, v, 0, NULL);
+        }
+    }
+
+    InterlockedExchange(&v->stop_decode, 0);
+    v->decode_thread = CreateThread(NULL, 0, decode_thread_proc, v, 0, NULL);
+    if (!v->decode_thread) {
+        close_reader(v);
+        return 0;
+    }
+    v->active = 1;
     return 1;
+}
+
+__declspec(dllexport) int32_t sarab_video_open_stream(
+    int64_t handle, const uint8_t *path_utf8, uint64_t path_len,
+    const uint8_t *cache_utf8, uint64_t cache_len) {
+    return sarab_video_open_stream_with_remux(handle, path_utf8, path_len, cache_utf8, cache_len, NULL, 0);
+}
+
+__declspec(dllexport) int32_t sarab_video_open(int64_t handle, const uint8_t *path_utf8, uint64_t path_len) {
+    return sarab_video_open_stream(handle, path_utf8, path_len, NULL, 0);
 }
 
 __declspec(dllexport) void sarab_video_close(int64_t handle) {
@@ -567,10 +941,10 @@ __declspec(dllexport) int32_t sarab_video_info(int64_t handle, int32_t *out) {
     SarabHost *h = (SarabHost *)(intptr_t)handle;
     if (!h || !h->video || !h->video->active || !out) return 0;
     SarabVideo *v = h->video;
-    out[0] = (int32_t)v->vid_w;
-    out[1] = (int32_t)v->vid_h;
-    out[2] = (int32_t)v->fps_num;
-    out[3] = (int32_t)v->fps_den;
+    out[0] = (int32_t)v->presented_format.width;
+    out[1] = (int32_t)v->presented_format.height;
+    out[2] = (int32_t)v->presented_format.fps_num;
+    out[3] = (int32_t)v->presented_format.fps_den;
     return 1;
 }
 
@@ -612,7 +986,7 @@ static int blit_texture_to_monitors(SarabHost *h, SarabVideo *v, ID3D11Texture2D
         if (mw > max_w) max_w = mw;
         if (mh > max_h) max_h = mh;
     }
-    if (!ensure_video_processor(v, v->vid_w, v->vid_h, max_w, max_h)) {
+    if (!ensure_video_processor(v, v->presented_format.width, v->presented_format.height, max_w, max_h)) {
         return 0;
     }
 
@@ -684,8 +1058,8 @@ static int blit_texture_to_monitors(SarabHost *h, SarabVideo *v, ID3D11Texture2D
         if (!ov) continue;
 
         // Aspect-preserving center-crop (cover) from video source to monitor rectangle.
-        int64_t vw = (int64_t)v->vid_w;
-        int64_t vh = (int64_t)v->vid_h;
+        int64_t vw = (int64_t)v->presented_format.width;
+        int64_t vh = (int64_t)v->presented_format.height;
         int64_t mw = (int64_t)t->width;
         int64_t mh = (int64_t)t->height;
         RECT src_rc = { 0, 0, (LONG)vw, (LONG)vh };
@@ -734,7 +1108,7 @@ static int blit_texture_to_monitors(SarabHost *h, SarabVideo *v, ID3D11Texture2D
 
 __declspec(dllexport) int64_t sarab_video_step(int64_t handle) {
     SarabHost *h = (SarabHost *)(intptr_t)handle;
-    if (!h || !h->video || !h->video->active || !h->video->reader) return -1;
+    if (!h || !h->video || !h->video->active) return -1;
     SarabVideo *v = h->video;
 
     if (!sarab_host_ensure_embed(h)) return -1;
@@ -742,52 +1116,26 @@ __declspec(dllexport) int64_t sarab_video_step(int64_t handle) {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
 
-    IMFSample *sample = NULL;
-    DWORD stream = 0, flags = 0;
-    LONGLONG ts = 0;
-    HRESULT hr = IMFSourceReader_ReadSample(
-        v->reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &stream, &flags, &ts, &sample);
-
-    if (SUCCEEDED(hr) && (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
-        if (sample) {
-            IMFSample_Release(sample);
-            sample = NULL;
+    SarabDecSlot slot;
+    memset(&slot, 0, sizeof(slot));
+    if (v->q_lock_init) {
+        EnterCriticalSection(&v->q_lock);
+        if (v->q_count > 0) {
+            slot = v->q[v->q_head];
+            v->q[v->q_head].sample = NULL;
+            v->q_head = (v->q_head + 1) % SARAB_DEC_Q_CAP;
+            v->q_count--;
         }
-        PROPVARIANT pos;
-        PropVariantInit(&pos);
-        pos.vt = VT_I8;
-        pos.hVal.QuadPart = 0;
-        hr = IMFSourceReader_SetCurrentPosition(v->reader, &GUID_NULL, &pos);
-        PropVariantClear(&pos);
-        if (FAILED(hr)) {
-            if (!v->last_wurl || !open_reader_wurl(v, v->last_wurl)) {
-                return -1;
-            }
-        }
-        flags = 0;
-        hr = IMFSourceReader_ReadSample(
-            v->reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &stream, &flags, &ts, &sample);
+        LeaveCriticalSection(&v->q_lock);
+        if (v->q_space_ev) SetEvent(v->q_space_ev);
     }
 
-    if (FAILED(hr)) {
-        if (sample) IMFSample_Release(sample);
-        return -1;
-    }
-    if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
-        IMFMediaType *cur = NULL;
-        if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(v->reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur) {
-            UINT64 sz = 0;
-            if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_SIZE, &sz))) {
-                v->vid_w = (uint32_t)(sz >> 32);
-                v->vid_h = (uint32_t)(sz & 0xFFFFFFFFu);
-            }
-            IMFMediaType_Release(cur);
-        }
-    }
-    if (!sample) {
+    if (!slot.sample) {
         return 0;
     }
+    v->presented_format = slot.format;
 
+    IMFSample *sample = slot.sample;
     int presented = 0;
     IMFMediaBuffer *buf = NULL;
     if (SUCCEEDED(IMFSample_GetBufferByIndex(sample, 0, &buf)) && buf) {
@@ -802,15 +1150,13 @@ __declspec(dllexport) int64_t sarab_video_step(int64_t handle) {
             }
             IMFDXGIBuffer_Release(dxgi_buf);
         } else {
-            // CPU fallback if a software decoder returned a plain IMFMediaBuffer.
             BYTE *data = NULL;
             DWORD max_len = 0, cur_len = 0;
             if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &data, &max_len, &cur_len)) && data && cur_len > 0) {
-                DXGI_FORMAT fmt = v->is_nv12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8X8_UNORM;
-                ID3D11Texture2D *up = ensure_upload_texture(v, v->vid_w, v->vid_h, fmt);
+                DXGI_FORMAT fmt = slot.format.is_nv12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8X8_UNORM;
+                ID3D11Texture2D *up = ensure_upload_texture(v, slot.format.width, slot.format.height, fmt);
                 if (up) {
-                    UINT row_pitch = v->stride > 0 ? v->stride : (v->is_nv12 ? v->vid_w : v->vid_w * 4u);
-                    ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)up, 0, NULL, data, row_pitch, 0);
+                    ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)up, 0, NULL, data, slot.format.stride, 0);
                     presented = blit_texture_to_monitors(h, v, up, 0);
                 }
                 IMFMediaBuffer_Unlock(buf);
@@ -828,17 +1174,6 @@ __declspec(dllexport) int64_t sarab_video_step(int64_t handle) {
         ? (int64_t)(((t1.QuadPart - t0.QuadPart) * 1000000LL) / v->qpc_freq.QuadPart)
         : 0LL;
     return us >= 0 ? us : 0;
-}
-
-static wchar_t *utf8_to_wide_dup(const uint8_t *s, uint64_t n) {
-    if (!s || n == 0) return NULL;
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)n, NULL, 0);
-    if (wlen <= 0) return NULL;
-    wchar_t *w = (wchar_t *)calloc((size_t)wlen + 1u, sizeof(wchar_t));
-    if (!w) return NULL;
-    MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)n, w, wlen);
-    w[wlen] = 0;
-    return w;
 }
 
 __declspec(dllexport) int32_t sarab_video_thumb(

@@ -71,6 +71,19 @@ pub fn youtube_stream_job_file(data: view str) -> str {
     join_path(data, "yt_stream_job.txt")
 }
 
+/// Folder for lightweight automatic pre-caching of short/medium live-stream loops (`<= 150 MB`).
+pub fn stream_cache_dir(data: view str) -> str {
+    join_path(join_path(data, "cache"), "streams")
+}
+
+pub fn stream_cache_file(data: view str, id: view str) -> str {
+    join_path(stream_cache_dir(data), "${id}.mp4")
+}
+
+pub fn ffmpeg_path(data: view str) -> str {
+    join_path(join_path(data, "bin"), "ffmpeg.exe")
+}
+
 /// Join a directory and a leaf with a backslash, tolerating a trailing separator on `base`.
 pub fn join_path(base: view str, leaf: view str) -> str {
     if base.len() == 0u64 {

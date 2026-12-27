@@ -1,6 +1,11 @@
 /// Sarab desktop manager: native Blood studio UI for live YouTube streaming, controllable downloads, scenes, pictures, and local videos.
 namespace sarab.manager
 
+extern service HostManager {
+    fn spawn_quiet(args: [u8]) -> u64 = "sarab_mgr_spawn_quiet"
+    fn kill_pid(pid: u64) -> i32 = "sarab_mgr_kill_pid"
+}
+
 priv const POLL_MS: i64 = 300i64
 priv const SCAN_MS: i64 = 2500i64
 priv const MAX_PICTURE_BYTES: u64 = 80_000_000u64
@@ -262,33 +267,15 @@ priv fn refresh_status(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
     s.status.running = false
 }
 
-priv fn launch_detached(program: str, args: [str]) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command(program)
+priv fn launch_detached(program: str, args: [str]) -> bool needs { HostManager } {
+    let argv = std.bytes.Bytes.new()
+    argv.push_str(program)
+    argv.push_byte(0u8)
     for i in 0..args.len() {
-        std.sys.arg(mut cmd, args[i])
+        argv.push_str(args[i])
+        argv.push_byte(0u8)
     }
-    let opts = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .Null,
-        stderr: .Null,
-        own_group: true,
-        reset_sigpipe: false,
-        detached: true,
-    }
-    let spawned = try std.sys.spawn_io(cmd, opts)
-    match move spawned {
-        .Ok(child) => {
-            let det = std.sys.IoChild.detach(move child)
-            match move det {
-                .Ok(_) => true,
-                .Err(std.sys.IoDetachError { child: rem, error: _ }) => {
-                    std.sys.IoChild.abort(move rem)
-                    false
-                }
-            }
-        }
-        .Err(_) => false,
-    }
+    HostManager.spawn_quiet(argv.view_of()) > 0u64
 }
 
 priv fn resolve_worker_bin(s: AppState) -> str needs { std.sys.Fs } {
@@ -296,7 +283,7 @@ priv fn resolve_worker_bin(s: AppState) -> str needs { std.sys.Fs } {
     if path_exists(sib) { sib } else { "dist\\sarab.exe" }
 }
 
-priv fn start_worker_process(mut s: AppState) needs { std.sys.Process, std.sys.Fs } {
+priv fn start_worker_process(mut s: AppState) needs { HostManager, std.sys.Fs } {
     let worker_bin = resolve_worker_bin(s)
     if !launch_detached(worker_bin, []) {
         set_notice(mut s, "Could not launch sarab.exe next to manager", true)
@@ -331,6 +318,18 @@ priv fn ps_thumb_download_lines(mut s: str) {
     s.push("  }\r\n")
 }
 
+priv fn ps_ytdlp_options(mut s: str) {
+    let sort = sarab.YOUTUBE_FORMAT_SORT
+    s.push("$$ytArgs = @('--no-playlist','--no-warnings','--js-runtimes','node','--socket-timeout','8','--retries','2','--extractor-retries','1','--format-sort-force','-S','${sort}')\r\n")
+    s.push("function Get-YtFailure([string[]]$$Lines, [string]$$Fallback) {\r\n")
+    s.push("  foreach ($$line in $$Lines) {\r\n")
+    s.push("    if ($$line -match 'Requested format is not available') { return 'No compatible MP4 video is available for this link.' }\r\n")
+    s.push("    if ($$line -match '^\\s*ERROR:') { return ($$line.Trim() -replace 'https?://\\S+', '[link]') }\r\n")
+    s.push("  }\r\n")
+    s.push("  return $$Fallback\r\n")
+    s.push("}\r\n")
+}
+
 priv fn ps_write_atomic_lines(mut s: str, var_path: view str, var_body: view str) {
     s.push("  $$tmp = \"")
     s.push(var_path)
@@ -349,16 +348,17 @@ priv fn yt_stream_script_text() -> str {
     s.push("$$ErrorActionPreference = 'Stop'\r\n")
     s.push("$$ProgressPreference = 'SilentlyContinue'\r\n")
     s.push("$$job = Join-Path $$DataDir 'yt_stream_job.txt'\r\n")
+    ps_ytdlp_options(mut s)
     s.push("try {\r\n")
     s.push("  Set-Content -NoNewline -Path $$job -Value \"resolving:$$Id\"\r\n")
     ps_ensure_ytdlp_lines(mut s)
     s.push("  $$watch = \"https://www.youtube.com/watch?v=$$Id\"\r\n")
     s.push("  $$prevErr = $$ErrorActionPreference\r\n")
     s.push("  $$ErrorActionPreference = 'Continue'\r\n")
-    s.push("  $$meta = & $$ytdlp --no-playlist --no-warnings -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>$$null\r\n")
+    s.push("  $$meta = & $$ytdlp @ytArgs -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>&1\r\n")
     s.push("  $$rc = $$LASTEXITCODE\r\n")
     s.push("  $$ErrorActionPreference = $$prevErr\r\n")
-    s.push("  if ($$rc -ne 0) { throw \"yt-dlp stream lookup failed (code $$rc)\" }\r\n")
+    s.push("  if ($$rc -ne 0) { throw (Get-YtFailure $$meta \"yt-dlp stream lookup failed (code $$rc)\") }\r\n")
     s.push("  $$lines = ($$meta -join \"`n\") -split \"`r?`n\"\r\n")
     s.push("  $$title = if ($$lines.Length -ge 1 -and $$lines[0].Trim()) { $$lines[0].Trim() } else { $$Id }\r\n")
     s.push("  $$vw = 0; $$vh = 0; $$vfps = 0; $$streamUrl = ''\r\n")
@@ -394,6 +394,12 @@ priv fn yt_dl_script_text() -> str {
     s.push("$$ErrorActionPreference = 'Stop'\r\n")
     s.push("$$ProgressPreference = 'SilentlyContinue'\r\n")
     s.push("$$dlFile = Join-Path $$DataDir 'yt_downloads.json'\r\n")
+    s.push("$$cacheRoot = Join-Path $$DataDir 'cache'\r\n")
+    s.push("$$cachedStream = Join-Path (Join-Path $$cacheRoot 'streams') \"$$Id.mp4\"\r\n")
+    s.push("$$cacheDir = Join-Path $$cacheRoot 'youtube'\r\n")
+    s.push("$$mp4 = Join-Path $$cacheDir \"$$Id.mp4\"\r\n")
+    s.push("$$ffmpeg = Join-Path (Join-Path $$DataDir 'bin') 'ffmpeg.exe'\r\n")
+    ps_ytdlp_options(mut s)
     s.push("$$Title = $$Id\r\n")
     s.push("if (Test-Path $$dlFile) { try { $$d0 = Get-Content -Raw $$dlFile | ConvertFrom-Json; foreach ($$it in $$d0.items) { if ($$it.id -eq $$Id -and $$it.title) { $$Title = [string]$$it.title } } } catch {} }\r\n")
     s.push("if ($$Title -eq $$Id) { $$yt0 = Join-Path $$DataDir 'youtube.json'; if (Test-Path $$yt0) { try { $$y0 = Get-Content -Raw $$yt0 | ConvertFrom-Json; foreach ($$yi in $$y0.items) { if ($$yi.id -eq $$Id -and $$yi.title) { $$Title = [string]$$yi.title } } } catch {} } }\r\n")
@@ -416,15 +422,36 @@ priv fn yt_dl_script_text() -> str {
     s.push("  $$tmp = \"$$dlFile.tmp\"\r\n")
     s.push("  try { [System.IO.File]::WriteAllText($$tmp, $$json, [System.Text.UTF8Encoding]::new($$false)); Move-Item -Force $$tmp $$dlFile } catch {}\r\n")
     s.push("}\r\n")
+    s.push("function Publish-OfflineVideo([string]$$Source, [bool]$$KeepSource) {\r\n")
+    s.push("  New-Item -ItemType Directory -Force -Path $$cacheDir | Out-Null\r\n")
+    s.push("  $$temp = \"$$mp4.$$PID.saving\"\r\n")
+    s.push("  try {\r\n")
+    s.push("    if (Test-Path -LiteralPath $$ffmpeg -PathType Leaf) {\r\n")
+    s.push("      & $$ffmpeg -nostdin -loglevel quiet -y -protocol_whitelist file -i $$Source -map '0:v:0' -map '0:a?' -c copy -movflags '+faststart' -f mp4 $$temp\r\n")
+    s.push("      if ($$LASTEXITCODE -ne 0) { throw 'FFmpeg could not prepare the MP4 for Windows playback.' }\r\n")
+    s.push("    } else {\r\n")
+    s.push("      [System.IO.File]::Copy($$Source, $$temp, $$true)\r\n")
+    s.push("    }\r\n")
+    s.push("    Move-Item -LiteralPath $$temp -Destination $$mp4 -Force\r\n")
+    s.push("    if (-not $$KeepSource) { Remove-Item -LiteralPath $$Source -ErrorAction SilentlyContinue }\r\n")
+    s.push("    $$size = '{0:F2} MiB' -f ((Get-Item -LiteralPath $$mp4).Length / 1MB)\r\n")
+    s.push("    Save-DlJob 'Done' 0 1000 $$size $$size '' '' ''\r\n")
+    s.push("  } finally { Remove-Item -LiteralPath $$temp -ErrorAction SilentlyContinue }\r\n")
+    s.push("}\r\n")
+    s.push("function Save-CachedStream {\r\n")
+    s.push("  if (-not (Test-Path -LiteralPath $$cachedStream -PathType Leaf)) { return $$false }\r\n")
+    s.push("  try { Publish-OfflineVideo $$cachedStream $$true; return $$true } catch { return $$false }\r\n")
+    s.push("}\r\n")
     s.push("try {\r\n")
     s.push("  Save-DlJob 'Queued' 0 0 '' '' '' '' ''\r\n")
+    s.push("  if (Save-CachedStream) { exit 0 }\r\n")
     ps_ensure_ytdlp_lines(mut s)
     s.push("  $$watch = \"https://www.youtube.com/watch?v=$$Id\"\r\n")
     s.push("  if (-not $$Title -or $$Title -eq $$Id) {\r\n")
     s.push("    try {\r\n")
     s.push("      $$prevErr = $$ErrorActionPreference\r\n")
     s.push("      $$ErrorActionPreference = 'Continue'\r\n")
-    s.push("      $$meta = & $$ytdlp --no-playlist --no-warnings -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>$$null\r\n")
+    s.push("      $$meta = & $$ytdlp @ytArgs -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>$$null\r\n")
     s.push("      $$rc = $$LASTEXITCODE\r\n")
     s.push("      $$ErrorActionPreference = $$prevErr\r\n")
     s.push("      if ($$rc -eq 0) {\r\n")
@@ -447,16 +474,16 @@ priv fn yt_dl_script_text() -> str {
     s.push("  }\r\n")
     s.push("  Save-DlJob 'Queued' 0 0 '' '' '' '' ''\r\n")
     ps_thumb_download_lines(mut s)
-    s.push("  $$mp4 = Join-Path $$cacheDir \"$$Id.mp4\"\r\n")
-    s.push("  $$part = Join-Path $$cacheDir \"$$Id.part.mp4\"\r\n")
+    s.push("  $$part = Join-Path $$cacheDir \"$$Id.direct.part.mp4\"\r\n")
     s.push("  $$psi = New-Object System.Diagnostics.ProcessStartInfo\r\n")
     s.push("  $$psi.FileName = $$ytdlp\r\n")
-    s.push("  $$psi.Arguments = \"--no-playlist --no-warnings --newline --progress --continue --no-mtime -f `\"$$Fmt`\" -o `\"$$part`\" `\"$$watch`\"\"\r\n")
+    s.push("  $$psi.Arguments = \"$$($$ytArgs -join ' ') --newline --progress --continue --no-mtime -f `\"$$Fmt`\" -o `\"$$part`\" `\"$$watch`\"\"\r\n")
     s.push("  $$psi.UseShellExecute = $$false\r\n")
     s.push("  $$psi.RedirectStandardOutput = $$true\r\n")
-    s.push("  $$psi.RedirectStandardError = $$false\r\n")
+    s.push("  $$psi.RedirectStandardError = $$true\r\n")
     s.push("  $$psi.CreateNoWindow = $$true\r\n")
     s.push("  $$proc = [System.Diagnostics.Process]::Start($$psi)\r\n")
+    s.push("  $$stderr = $$proc.StandardError.ReadToEndAsync()\r\n")
     s.push("  $$lastWrite = [DateTime]::UtcNow\r\n")
     s.push("  $$pct = 0; $$dl = ''; $$tot = ''; $$spd = ''; $$eta = ''\r\n")
     s.push("  Save-DlJob 'Downloading' $$proc.Id 0 '' '' '' '' ''\r\n")
@@ -481,10 +508,11 @@ priv fn yt_dl_script_text() -> str {
     s.push("  $$curSt = Read-DlState $$Id\r\n")
     s.push("  if ($$curSt -eq 'Paused' -or $$curSt -eq 'Cancelled') { exit 0 }\r\n")
     s.push("  if ($$proc.ExitCode -eq 0 -and (Test-Path $$part)) {\r\n")
-    s.push("    Move-Item -Force $$part $$mp4\r\n")
-    s.push("    Save-DlJob 'Done' 0 1000 $$tot $$tot '' '' ''\r\n")
+    s.push("    Publish-OfflineVideo $$part $$false\r\n")
     s.push("  } else {\r\n")
-    s.push("    Save-DlJob 'Failed' 0 $$pct $$dl $$tot '' '' \"yt-dlp exited $$($$proc.ExitCode)\"\r\n")
+    s.push("    if (Save-CachedStream) { exit 0 }\r\n")
+    s.push("    $$err = Get-YtFailure ($$stderr.GetAwaiter().GetResult() -split '\\r?\\n') \"yt-dlp exited $$($$proc.ExitCode)\"\r\n")
+    s.push("    Save-DlJob 'Failed' 0 $$pct $$dl $$tot '' '' $$err\r\n")
     s.push("  }\r\n")
     s.push("} catch {\r\n")
     s.push("  $$curSt = Read-DlState $$Id\r\n")
@@ -515,7 +543,7 @@ priv fn find_youtube_entry(s: AppState, id: view str) -> Option<sarab.YouTubeEnt
     .None
 }
 
-priv fn start_youtube_stream(mut s: AppState, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn start_youtube_stream(mut s: AppState, id: str) needs { HostManager, std.sys.Fs, std.sys.Clock } {
     if !write_atomic_text(s.yt_stream_script_path, yt_stream_script_text()) {
         set_notice(mut s, "Could not write stream helper script", true)
         return
@@ -538,6 +566,7 @@ priv fn start_youtube_stream(mut s: AppState, id: str) needs { std.sys.Fs, std.s
         s.yt_resolve_started_unix = now_unix_s()
         set_notice(mut s, "Resolving ${h}p live stream (usually 3-8s)...", false)
     } else {
+        remove_quiet(s.yt_stream_job_path)
         s.yt_resolving = false
         s.yt_resolve_started_unix = 0u64
         set_notice(mut s, "Failed to start YouTube stream lookup", true)
@@ -562,7 +591,7 @@ priv fn upsert_download_job(mut s: AppState, move job: sarab.DownloadJob) needs 
     save_downloads_store(s)
 }
 
-priv fn start_youtube_download(mut s: AppState, id: str, max_h: u32, title_hint: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn start_youtube_download(mut s: AppState, id: str, max_h: u32, title_hint: str) needs { HostManager, std.sys.Fs, std.sys.Clock } {
     if !write_atomic_text(s.yt_dl_script_path, yt_dl_script_text()) {
         set_notice(mut s, "Could not write download helper script", true)
         return
@@ -607,7 +636,13 @@ priv fn start_youtube_download(mut s: AppState, id: str, max_h: u32, title_hint:
     if launch_detached("powershell.exe", args) {
         set_notice(mut s, "Queued ${max_h}p offline download", false)
     } else {
-        set_notice(mut s, "Failed to launch download process", true)
+        let error = "Failed to launch download process"
+        if find_job_index(s.downloads.view_of(), id) is .Some(ix) {
+            s.downloads[ix].state = .Failed
+            s.downloads[ix].error = error.clone()
+            save_downloads_store(s)
+        }
+        set_notice(mut s, error, true)
     }
 }
 
@@ -617,20 +652,27 @@ priv fn cleanup_youtube_part_files(s: AppState, id: view str) needs { std.sys.Fs
     remove_quiet(sarab.join_path(dir, "${id}.part.mp4.part"))
     remove_quiet(sarab.join_path(dir, "${id}.part.mp4.ytdl"))
     remove_quiet(sarab.join_path(dir, "${id}.part"))
+    remove_quiet(sarab.join_path(dir, "${id}.direct.part.mp4"))
+    remove_quiet(sarab.join_path(dir, "${id}.direct.part.mp4.part"))
+    remove_quiet(sarab.join_path(dir, "${id}.direct.part.mp4.ytdl"))
 }
 
 priv fn has_youtube_part_file(s: AppState, id: view str) -> bool needs { std.sys.Fs } {
     let dir = sarab.youtube_cache_dir(s.data_dir)
-    path_exists(sarab.join_path(dir, "${id}.part.mp4.part")) || path_exists(sarab.join_path(dir, "${id}.part.mp4"))
+    path_exists(sarab.join_path(dir, "${id}.direct.part.mp4.part")) || path_exists(sarab.join_path(dir, "${id}.direct.part.mp4")) ||
+        path_exists(sarab.join_path(dir, "${id}.part.mp4.part")) || path_exists(sarab.join_path(dir, "${id}.part.mp4"))
 }
 
-priv fn kill_download_pid(pid: u64) needs { std.sys.Process } {
+priv fn kill_download_pid(pid: u64) needs { HostManager } {
     if pid > 0u64 {
-        let _k = try std.sys.Process.kill(pid, 9i32)
+        let _result = HostManager.kill_pid(pid)
     }
 }
 
-priv fn poll_stream_job(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+priv fn poll_stream_job(mut s: AppState) needs { HostManager, std.sys.Fs, std.sys.Clock } {
+    if !s.yt_resolving {
+        return
+    }
     if !path_exists(s.yt_stream_job_path) {
         if s.yt_resolving && s.yt_resolve_started_unix > 0u64 && now_unix_s() > s.yt_resolve_started_unix + 45u64 {
             s.yt_resolving = false
@@ -660,12 +702,13 @@ priv fn poll_stream_job(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
         s.thumbs_dirty = true
         if sarab.is_youtube_id(id) {
             let wid = "youtube:${id}"
-            if s.worker_online {
-                let _r = send_control(s, .Reload)
-            }
             apply_wallpaper_id(mut s, wid)
             s.yt_field.set("")
-            set_notice(mut s, "Streaming directly from YouTube (no file saved)", false)
+            if s.worker_online {
+                set_notice(mut s, "YouTube stream ready", false)
+            } else {
+                start_worker_process(mut s)
+            }
         }
         return
     }
@@ -683,6 +726,9 @@ priv fn poll_downloads_store(mut s: AppState) needs { std.sys.Fs, std.sys.Clock 
         return
     }
     let raw = read_text_or(s.downloads_path, "")
+    if raw.len() == 0u64 {
+        return
+    }
     let parsed = sarab.decode_downloads(raw)
     let now = now_unix_s()
     let recovered = false
@@ -759,7 +805,7 @@ priv fn resolve_local_video_full_path(s: AppState, key: view str) -> Option<str>
     .None
 }
 
-priv fn spawn_video_thumb_if_needed(mut s: AppState, file_name: view str) needs { std.sys.Fs, std.sys.Process } {
+priv fn spawn_video_thumb_if_needed(mut s: AppState, file_name: view str) needs { HostManager, std.sys.Fs } {
     if contains_str(s.thumb_pending.view_of(), file_name) {
         return
     }
@@ -770,12 +816,13 @@ priv fn spawn_video_thumb_if_needed(mut s: AppState, file_name: view str) needs 
     let .Some(vid_path) = resolve_local_video_full_path(s, file_name) else {
         return
     }
-    s.thumb_pending.push(file_name.to_owned())
     let worker_bin = resolve_worker_bin(s)
-    let _ok = launch_detached(worker_bin, ["--thumb", vid_path, out_rgba])
+    if launch_detached(worker_bin, ["--thumb", vid_path, out_rgba]) {
+        s.thumb_pending.push(file_name.to_owned())
+    }
 }
 
-priv fn build_entry_thumb(mut s: AppState, entry: sarab.Wallpaper, mut sh: ui.Window) -> ThumbSlot needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+priv fn build_entry_thumb(mut s: AppState, entry: sarab.Wallpaper, mut sh: ui.Window) -> ThumbSlot needs { HostManager, ui.WindowHost, std.sys.Fs } {
     let id = entry.id()
     match entry.kind {
         .Scene => {
@@ -812,7 +859,7 @@ priv fn build_entry_thumb(mut s: AppState, entry: sarab.Wallpaper, mut sh: ui.Wi
     }
 }
 
-priv fn sync_thumbnails(mut s: AppState, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+priv fn sync_thumbnails(mut s: AppState, mut sh: ui.Window) -> bool needs { HostManager, ui.WindowHost, std.sys.Fs } {
     if !s.thumbs_dirty {
         return false
     }
@@ -923,7 +970,7 @@ priv fn check_pending_video_thumbs(mut s: AppState) needs { std.sys.Fs } {
     }
 }
 
-priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { HostManager, std.sys.Fs, std.sys.Clock } {
     match move msg {
         .Poll => {
             refresh_status(mut s)
@@ -1958,12 +2005,12 @@ priv fn app_draw(s: AppState, mut v: ui.View<Msg>) {
 // ---------------------------------------------------------------------------
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { ui.WindowHost } {
+    provide { HostManager, ui.WindowHost } {
         run_manager()
     }
 }
 
-priv fn run_manager() -> u8 needs { ui.WindowHost, std.sys.Host } {
+priv fn run_manager() -> u8 needs { HostManager, ui.WindowHost, std.sys.Host } {
     let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
     let profile = std.sys.Env.var("USERPROFILE") ?? ""
     if local.len() == 0u64 || profile.len() == 0u64 {
@@ -1994,8 +2041,6 @@ priv fn run_manager() -> u8 needs { ui.WindowHost, std.sys.Host } {
     let stream_job = sarab.youtube_stream_job_file(data)
     let stream_script = sarab.data_file(data, "yt_stream.ps1")
     let dl_script = sarab.data_file(data, "yt_download.ps1")
-    remove_quiet(stream_job)
-
     let state = AppState {
         exe_path: argv0,
         data_dir: data,

@@ -47,13 +47,13 @@ Most modern wallpaper engines bundle a Chromium/WebView2 runtime or a 100+ MB me
 Plus support for:
 - **Local static pictures** (`PNG`, `JPEG`, `WebP`, `BMP`, first-frame `GIF`) in `%USERPROFILE%\Pictures\Sarab`
 - **Local high-res / 60 FPS videos** (`MP4`, `MKV`, `WebM`, `MOV`, `M4V`) in `%USERPROFILE%\Videos\Sarab` (or `Pictures\Sarab`)
-- **YouTube wallpapers (`1080p` / `2K` / `4K` @ 60 FPS)** — paste any YouTube link in `Sarab Manager` (auto-fetches `yt-dlp.exe` on first use and caches the video locally for zero-stutter offline looping)
+- **YouTube wallpapers (`1080p` / `2K` / `4K` @ 60 FPS)** — paste any YouTube link in `Sarab Manager` to stream live directly over HTTPS with background pre-caching and smooth looping, or download offline with Pause/Resume/Cancel controls
 
 ---
 
 ## Download & Quick Start (Windows 10/11 x64)
 
-1. Download **`Sarab-v0.2.0-win64.zip`** from the [**Latest Release**](https://github.com/ody09/sarab/releases/latest).
+1. Download **`Sarab-v0.3.1-win64.zip`** from the [**Latest Release**](https://github.com/ody09/sarab/releases/latest).
 2. Extract the archive anywhere (e.g. `C:\Program Files\Sarab` or `Desktop\Sarab`).
 3. Run **`sarab-manager.exe`** to open the library, pick a scene/picture/video or paste a YouTube link, and click **Start worker**.
 4. Drop images into `%USERPROFILE%\Pictures\Sarab` or videos into `%USERPROFILE%\Videos\Sarab` and click **Refresh**.

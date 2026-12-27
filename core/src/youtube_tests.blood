@@ -50,6 +50,9 @@ test "youtube: stream URL expire parser and usability check" {
     assert !is_stream_usable(url, 1798401750u64, 1798401700u64)
     assert !is_stream_usable("", 1798401750u64, 1798400000u64)
     assert is_stream_usable("https://example.com/v.mp4", 0u64, 1798400000u64)
+    assert !is_stream_usable("https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1798401750", 0u64, 1798400000u64)
+    assert !is_stream_usable("https://example.com/index.M3U8?token=fixture", 0u64, 1798400000u64)
+    assert is_stream_usable("https://example.com/v.mp4?tag=foo.m3u8", 0u64, 1798400000u64)
 }
 
 test "youtube: stream fields survive JSON encode/decode round-trip" {
@@ -69,7 +72,7 @@ test "youtube: stream fields survive JSON encode/decode round-trip" {
     assert out[0].stream_url == "https://rr2.googlevideo.com/videoplayback?expire=1798401750"
     assert out[0].stream_expires_unix == 1798401750u64
     assert out[0].max_height == 2160u32
-    assert youtube_stream_format_spec(2160u32).contains("height<=2160")
+    assert youtube_stream_format_spec(2160u32) == "bv*[height<=2160][ext=mp4][protocol=https]"
 }
 
 test "paths: download store and video thumb paths" {
@@ -77,4 +80,5 @@ test "paths: download store and video thumb paths" {
     assert thumbs_cache_dir("C:\\Users\\x\\AppData\\Local\\Sarab") == "C:\\Users\\x\\AppData\\Local\\Sarab\\cache\\thumbs"
     assert video_thumb_path("C:\\Data\\Sarab", "galaxy 2k.mp4") == "C:\\Data\\Sarab\\cache\\thumbs\\galaxy_2k.mp4.rgba"
     assert youtube_stream_job_file("C:\\Data\\Sarab") == "C:\\Data\\Sarab\\yt_stream_job.txt"
+    assert stream_cache_file("C:\\Data\\Sarab", "AKfsikEXZHM") == "C:\\Data\\Sarab\\cache\\streams\\AKfsikEXZHM.mp4"
 }

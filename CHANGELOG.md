@@ -2,6 +2,18 @@
 
 All notable changes to **Sarab** are documented in this file.
 
+## [0.3.1] - 2026-12-27
+
+### Fixed
+- **Seamless Zero-Stall Video Looping & Pre-Caching (`worker/platform/video_d3d11.c`, `worker/src/main.blood`, `core/src/paths.blood`)**:
+  - Replaced synchronous worker-thread frame reading and `SetCurrentPosition(0)` stream seeks with a dedicated background decode thread (`SARAB_DEC_Q_CAP = 8`) and pre-rolled standby `IMFSourceReader`, eliminating multi-second stalls at loop boundaries.
+  - Added background WinHTTP stream pre-caching (`cache\streams\<id>.mp4`, up to `150 MB`, trimmed to recent entries) with optional local `ffmpeg.exe` faststart remuxing so looped streams promote automatically to disk playback.
+- **Background Download & Resolve Launcher (`manager/platform/win32_exec.c`, `manager/src/main.blood`)**:
+  - Added `HostManager.spawn_quiet` / `kill_pid` using Win32 `CreateProcessW(..., CREATE_NO_WINDOW)` with escaped wide arguments, fixing silent `powershell.exe` launch failures under detached spawns so YouTube downloads, Pause/Resume/Cancel, and stream lookups start reliably from `sarab-manager.exe`.
+  - Added `Save-CachedStream` offline promotion in `yt_download.ps1`, better `yt-dlp` error reporting (`Get-YtFailure`), and clean removal of `cache\streams\<id>.mp4` / `*.direct.part.mp4*` on `DropCache`.
+- **Direct HTTPS MP4 Stream Selection (`core/src/youtube.blood`, `core/src/youtube_tests.blood`)**:
+  - Updated `youtube_stream_format_spec` to `bv*[height<=${h}][ext=mp4][protocol=https]` with `YOUTUBE_FORMAT_SORT = "res,fps,vcodec:h264"` and rejected `/manifest/`, `.m3u8`, and `.mpd` playlist URLs in `is_stream_usable`.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

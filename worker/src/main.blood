@@ -348,7 +348,7 @@ priv fn first_http_line(raw: view str) -> Option<str> {
     let lines = raw.lines()
     for i in 0..lines.len() {
         let ln = lines[i].trim()
-        if ln.starts_with("https://") || ln.starts_with("http://") {
+        if sarab.is_stream_usable(ln, 0u64, 0u64) {
             return .Some(ln)
         }
     }
@@ -368,7 +368,8 @@ priv fn refresh_youtube_stream(w: Worker, id: view str, now_unix: u64) -> Option
     let exe = if path_exists(ytdlp_local) { ytdlp_local } else { "yt-dlp.exe" }
     let fmt = sarab.youtube_stream_format_spec(max_h)
     let watch = sarab.youtube_watch_url(id)
-    let cmd = "\"${exe}\" --no-playlist --no-warnings -g -f \"${fmt}\" \"${watch}\""
+    let sort = sarab.YOUTUBE_FORMAT_SORT
+    let cmd = "\"${exe}\" --no-playlist --no-warnings --js-runtimes node --socket-timeout 8 --retries 2 --extractor-retries 1 --format-sort-force -S ${sort} -g -f \"${fmt}\" \"${watch}\""
     let cmd_bytes = std.bytes.of_str(cmd)
     let out = Vec.filled(8192u64, 0u8)
     let out_view = out.view_of_mut()
@@ -420,6 +421,29 @@ priv fn refresh_youtube_stream(w: Worker, id: view str, now_unix: u64) -> Option
     .Some(fresh_url)
 }
 
+priv fn trim_stream_cache(data_dir: view str) needs { std.sys.Fs } {
+    let dir = sarab.stream_cache_dir(data_dir)
+    match try std.sys.Fs.list(dir) {
+        .Ok(entries) => {
+            let kept: u64 = 0u64
+            let i = entries.len()
+            while i > 0u64 {
+                i -= 1u64
+                let e = entries[i]
+                if e.kind == .File && e.name.ends_with(".mp4") {
+                    // Leave room for the stream that is about to be cached.
+                    if kept < 2u64 {
+                        kept += 1u64
+                    } else {
+                        remove_file_quiet(sarab.join_path(dir, e.name))
+                    }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
 priv fn open_youtube_video(w: Worker, id: view str) -> bool needs { HostSarab, std.sys.Fs } {
     let cached = sarab.youtube_video_path(w.data_dir, id)
     if path_exists(cached) {
@@ -428,13 +452,25 @@ priv fn open_youtube_video(w: Worker, id: view str) -> bool needs { HostSarab, s
             return true
         }
     }
+    let scache = sarab.stream_cache_file(w.data_dir, id)
+    if path_exists(scache) {
+        let sb = std.bytes.of_str(scache)
+        if HostSarab.video_open(w.host, sb.view_of()) == 1i32 {
+            return true
+        }
+        remove_file_quiet(scache)
+    }
+    trim_stream_cache(w.data_dir)
+    let cb = std.bytes.of_str(scache)
+    let ffmpeg = sarab.ffmpeg_path(w.data_dir)
+    let remux = if path_exists(ffmpeg) { std.bytes.of_str(ffmpeg) } else { Vec.new<u8>() }
     let now_unix = HostSarab.unix_time(w.host)
     let items = sarab.decode_youtube_list(read_text_or(w.youtube_path, ""))
     for i in 0..items.len() {
         if items[i].id == id {
             if sarab.is_stream_usable(items[i].stream_url, items[i].stream_expires_unix, now_unix) {
                 let sb = std.bytes.of_str(items[i].stream_url)
-                if HostSarab.video_open(w.host, sb.view_of()) == 1i32 {
+                if HostSarab.video_open_stream(w.host, sb.view_of(), cb.view_of(), remux.view_of()) == 1i32 {
                     return true
                 }
             }
@@ -443,7 +479,7 @@ priv fn open_youtube_video(w: Worker, id: view str) -> bool needs { HostSarab, s
     }
     if refresh_youtube_stream(w, id, now_unix) is .Some(fresh_url) {
         let fb = std.bytes.of_str(fresh_url)
-        return HostSarab.video_open(w.host, fb.view_of()) == 1i32
+        return HostSarab.video_open_stream(w.host, fb.view_of(), cb.view_of(), remux.view_of()) == 1i32
     }
     false
 }
@@ -728,6 +764,9 @@ priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
 priv fn handle_command(mut w: Worker, move cmd: sarab.Command) needs { HostSarab, std.sys.Fs } {
     match cmd {
         .Set { wallpaper } => {
+            if wallpaper.starts_with("youtube:") && w.library.resolve(wallpaper).is_none() {
+                let _scanned = scan_media(mut w)
+            }
             apply_wallpaper(mut w, wallpaper)
         }
         .DropCache { id } => {
@@ -738,10 +777,13 @@ priv fn handle_command(mut w: Worker, move cmd: sarab.Command) needs { HostSarab
                 w.video_active = false
             }
             remove_file_quiet(sarab.youtube_video_path(w.data_dir, id))
+            remove_file_quiet(sarab.stream_cache_file(w.data_dir, id))
             let cache_dir = sarab.youtube_cache_dir(w.data_dir)
             remove_file_quiet(sarab.join_path(cache_dir, "${id}.part.mp4"))
             remove_file_quiet(sarab.join_path(cache_dir, "${id}.part.mp4.part"))
             remove_file_quiet(sarab.join_path(cache_dir, "${id}.part"))
+            remove_file_quiet(sarab.join_path(cache_dir, "${id}.direct.part.mp4"))
+            remove_file_quiet(sarab.join_path(cache_dir, "${id}.direct.part.mp4.part"))
             if was_current {
                 load_wallpaper_content(mut w)
             }
@@ -1054,6 +1096,7 @@ priv fn run_main() -> u8 needs { HostSarab, std.sys.Host, std.sys.Env, std.sys.F
     std.sys.Fs.make_dir_all(pictures) ?? ()
     std.sys.Fs.make_dir_all(videos) ?? ()
     std.sys.Fs.make_dir_all(sarab.youtube_cache_dir(data)) ?? ()
+    std.sys.Fs.make_dir_all(sarab.stream_cache_dir(data)) ?? ()
 
     let host = HostSarab.create()
     if host == 0u64 {

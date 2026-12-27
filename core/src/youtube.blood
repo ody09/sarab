@@ -105,9 +105,12 @@ pub fn youtube_watch_url(id: view str) -> str {
     "https://www.youtube.com/watch?v=${id}"
 }
 
+pub const YOUTUBE_FORMAT_SORT: str = "res,fps,vcodec:h264"
+
+/// Media Foundation needs a directly readable video file for wallpaper playback.
 pub fn youtube_stream_format_spec(max_height: u32) -> str {
     let h = if max_height > 0u32 { max_height } else { 1440u32 }
-    "bv*[height<=${h}][ext=mp4]/bv*[height<=${h}]/b[ext=mp4]/b"
+    "bv*[height<=${h}][ext=mp4][protocol=https]"
 }
 
 /// Extract the Unix `expire=<seconds>` timestamp from a signed media stream URL when present.
@@ -136,7 +139,12 @@ pub fn parse_url_expire(url: view str) -> Option<u64> {
 
 /// True when `url` is non-empty and not within 120 seconds of `expires_unix` (0 = unknown expiry).
 pub fn is_stream_usable(url: view str, expires_unix: u64, now_unix: u64) -> bool {
-    if url.len() == 0u64 {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return false
+    }
+    let path_end = find_substr(url, "?") ?? url.len()
+    let path = lower_ascii(url[0u64..path_end])
+    if path.contains("/manifest/") || path.ends_with(".m3u8") || path.ends_with(".mpd") {
         return false
     }
     if expires_unix == 0u64 {

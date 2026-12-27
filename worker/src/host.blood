@@ -23,6 +23,7 @@ extern service HostSarab {
     fn probe_info(h: u64, mut buf: [u8]) -> i32 = "sarab_host_probe_info"
 
     fn video_open(h: u64, path: [u8]) -> i32 = "sarab_video_open"
+    fn video_open_stream(h: u64, url: [u8], cache_path: [u8], ffmpeg_path: [u8]) -> i32 = "sarab_video_open_stream_with_remux"
     fn video_close(h: u64) = "sarab_video_close"
     fn video_step(h: u64) -> i64 = "sarab_video_step"
     fn video_info(h: u64, @ptr mut out: [i32]) -> i32 = "sarab_video_info"

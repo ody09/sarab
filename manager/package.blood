@@ -11,7 +11,11 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
     ffi: Ffi {
+        symbols: ["sarab_mgr_*"]
         windows: Link {
+            c_sources: ["platform/win32_exec.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00"]
+            libs: ["kernel32", "user32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }
