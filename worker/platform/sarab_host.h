@@ -68,6 +68,7 @@ typedef struct SarabHost {
     int embed_mode;
     HWND parent;
     int raised_style; // child windows created with WS_EX_LAYERED
+    int video_mode;   // 1 = use WS_EX_NOREDIRECTIONBITMAP for DirectComposition video
 
     int session_notified;
     int session_locked;
@@ -84,6 +85,7 @@ typedef struct SarabHost {
 } SarabHost;
 
 int sarab_host_ensure_embed(SarabHost *h);
+int32_t sarab_host_reembed(int64_t handle);
 void sarab_video_on_monitors_rebuilt(SarabHost *h);
 void sarab_video_destroy_internal(SarabHost *h);
 

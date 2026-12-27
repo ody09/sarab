@@ -381,7 +381,7 @@ static int ensure_monitor_target(SarabHost *h, SarabVideo *v, int i) {
     scd.BufferCount = 2;
     scd.Scaling = DXGI_SCALING_STRETCH;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
     HRESULT hr = IDXGIFactory2_CreateSwapChainForComposition(
         v->factory, (IUnknown *)v->dev, &scd, NULL, &t->swapchain);
@@ -406,21 +406,8 @@ static int ensure_monitor_target(SarabHost *h, SarabVideo *v, int i) {
     v->dcomp->lpVtbl->Commit(v->dcomp);
 
     for (UINT b = 0; b < 2; b++) {
-        hr = IDXGISwapChain1_GetBuffer(t->swapchain, b, &IID_ID3D11Texture2D, (void **)&t->out_tex[b]);
-        if (FAILED(hr) || !t->out_tex[b]) {
-            release_target(v, i);
-            return 0;
-        }
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd;
-        memset(&ovd, 0, sizeof(ovd));
-        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        ovd.Texture2D.MipSlice = 0;
-        hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(
-            v->vdev, (ID3D11Resource *)t->out_tex[b], v->vp_enum, &ovd, &t->out_views[b]);
-        if (FAILED(hr) || !t->out_views[b]) {
-            release_target(v, i);
-            return 0;
-        }
+        t->out_tex[b] = NULL;
+        t->out_views[b] = NULL;
     }
 
     t->hwnd = hwnd;
@@ -503,6 +490,10 @@ static int configure_reader_type(SarabVideo *v, const GUID *subtype, int is_nv12
 __declspec(dllexport) int32_t sarab_video_open(int64_t handle, const uint8_t *path_utf8, uint64_t path_len) {
     SarabHost *h = (SarabHost *)(intptr_t)handle;
     if (!h || !path_utf8 || path_len == 0) return 0;
+    if (!h->video_mode) {
+        h->video_mode = 1;
+        sarab_host_reembed((int64_t)(intptr_t)h);
+    }
     if (!sarab_host_ensure_embed(h)) return 0;
 
     SarabVideo *v = ensure_device(h);
@@ -546,8 +537,14 @@ __declspec(dllexport) int32_t sarab_video_open(int64_t handle, const uint8_t *pa
 
 __declspec(dllexport) void sarab_video_close(int64_t handle) {
     SarabHost *h = (SarabHost *)(intptr_t)handle;
-    if (!h || !h->video) return;
-    sarab_video_destroy_internal(h);
+    if (!h) return;
+    if (h->video) {
+        sarab_video_destroy_internal(h);
+    }
+    if (h->video_mode) {
+        h->video_mode = 0;
+        sarab_host_reembed((int64_t)(intptr_t)h);
+    }
 }
 
 __declspec(dllexport) int32_t sarab_video_info(int64_t handle, int32_t *out) {
@@ -628,19 +625,42 @@ static int blit_texture_to_monitors(SarabHost *h, SarabVideo *v, ID3D11Texture2D
         if (!ensure_monitor_target(h, v, i)) continue;
         SarabVideoTarget *t = &v->targets[i];
 
-        // Match the swapchain's current backbuffer (index 0 in FLIP_DISCARD points to the next buffer).
+        // Match the swapchain's current backbuffer (flip-model always exposes current backbuffer at index 0).
         ID3D11Texture2D *back = NULL;
-        if (FAILED(IDXGISwapChain1_GetBuffer(t->swapchain, 0, &IID_ID3D11Texture2D, (void **)&back)) || !back) {
+        hr = IDXGISwapChain1_GetBuffer(t->swapchain, 0, &IID_ID3D11Texture2D, (void **)&back);
+        if (FAILED(hr) || !back) {
             continue;
         }
         ID3D11VideoProcessorOutputView *ov = NULL;
+        int empty_slot = -1;
         for (int b = 0; b < 2; b++) {
             if (t->out_tex[b] == back) {
                 ov = t->out_views[b];
                 break;
             }
+            if (!t->out_tex[b] && empty_slot < 0) {
+                empty_slot = b;
+            }
         }
-        ID3D11Texture2D_Release(back);
+        if (!ov) {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd;
+            memset(&ovd, 0, sizeof(ovd));
+            ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            ovd.Texture2D.MipSlice = 0;
+            hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(
+                v->vdev, (ID3D11Resource *)back, v->vp_enum, &ovd, &ov);
+            if (SUCCEEDED(hr) && ov) {
+                int slot = (empty_slot >= 0) ? empty_slot : 0;
+                if (t->out_views[slot]) ID3D11VideoProcessorOutputView_Release(t->out_views[slot]);
+                if (t->out_tex[slot]) ID3D11Texture2D_Release(t->out_tex[slot]);
+                t->out_tex[slot] = back;
+                t->out_views[slot] = ov;
+                back = NULL; // ownership transferred to t->out_tex[slot]
+            } else {
+                ov = NULL;
+            }
+        }
+        if (back) ID3D11Texture2D_Release(back);
         if (!ov) continue;
 
         // Aspect-preserving center-crop (cover) from video source to monitor rectangle.
@@ -670,6 +690,11 @@ static int blit_texture_to_monitors(SarabHost *h, SarabVideo *v, ID3D11Texture2D
         ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src_rc);
         ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &dst_rc);
         ID3D11VideoContext_VideoProcessorSetOutputTargetRect(v->vctx, v->vp, TRUE, &dst_rc);
+        D3D11_VIDEO_COLOR opaque_bg;
+        memset(&opaque_bg, 0, sizeof(opaque_bg));
+        opaque_bg.RGBA.A = 1.0f;
+        ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(v->vctx, v->vp, FALSE, &opaque_bg);
+        ID3D11VideoContext_VideoProcessorSetOutputAlphaFillMode(v->vctx, v->vp, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0);
 
         D3D11_VIDEO_PROCESSOR_STREAM stream;
         memset(&stream, 0, sizeof(stream));

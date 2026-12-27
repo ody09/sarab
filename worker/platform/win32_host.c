@@ -144,7 +144,10 @@ static int create_wall_windows(SarabHost *h, HWND parent, HWND after, int layere
     if (!parent || !IsWindow(parent)) {
         return 0;
     }
-    DWORD ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | (layered ? WS_EX_LAYERED : 0);
+    int use_dcomp = h->video_mode ? 1 : 0;
+    int use_layered = (!use_dcomp && layered) ? 1 : 0;
+    DWORD ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW |
+        (use_dcomp ? WS_EX_NOREDIRECTIONBITMAP : (use_layered ? WS_EX_LAYERED : 0));
     DWORD style = WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE;
     for (int i = 0; i < h->mon_count; i++) {
         RECT r = h->mons[i].rect;
@@ -160,7 +163,7 @@ static int create_wall_windows(SarabHost *h, HWND parent, HWND after, int layere
             destroy_wall_windows(h);
             return 0;
         }
-        if (layered) {
+        if (use_layered) {
             SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         }
         SetWindowPos(hwnd, after, r.left, r.top, w, ht, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
@@ -172,7 +175,7 @@ static int create_wall_windows(SarabHost *h, HWND parent, HWND after, int layere
             return 0;
         }
     }
-    h->raised_style = layered;
+    h->raised_style = use_layered;
     return 1;
 }
 
