@@ -1,0 +1,21 @@
+/// Unit tests for selection persistence.
+namespace sarab
+
+test "selection: encode and decode round-trip" {
+    let a = encode_selection("scene:nebula")
+    assert a.contains("\"wallpaper\": \"scene:nebula\"")
+    assert decode_selection(a) == "scene:nebula"
+    let p = encode_selection("picture:Sunset Beach.png")
+    assert decode_selection(p) == "picture:Sunset Beach.png"
+}
+
+test "selection: invalid input falls back to the default" {
+    assert decode_selection("") == default_wallpaper()
+    assert decode_selection("not json") == default_wallpaper()
+    assert decode_selection("{}") == default_wallpaper()
+    assert decode_selection("{\"wallpaper\": 7}") == default_wallpaper()
+    assert decode_selection("{\"wallpaper\": \"scene:unknown\"}") == default_wallpaper()
+    assert decode_selection("{\"wallpaper\": \"picture:../evil.png\"}") == default_wallpaper()
+    assert decode_selection("{\"wallpaper\": \"scene:dunes\", \"extra\": true}") == "scene:dunes"
+    assert encode_selection("bogus") == encode_selection(default_wallpaper())
+}

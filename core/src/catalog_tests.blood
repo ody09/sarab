@@ -1,0 +1,104 @@
+/// Unit tests for the library catalog and wallpaper id parsing.
+namespace sarab
+
+test "catalog: picture file name filter accepts supported extensions only" {
+    assert is_picture_name("photo.png")
+    assert is_picture_name("Photo.JPG")
+    assert is_picture_name("a.jpeg") && is_picture_name("x.webp") && is_picture_name("y.bmp") && is_picture_name("z.gif")
+    assert is_picture_name("a.gif")
+    assert is_picture_name("sunset over water (1).png")
+    let bad = [
+        "photo.txt", "noext", ".png", " lead.png", "trail.png ", "name.png.",
+        "evil\\name.png", "a/b.png", "a:b.png", "a*b.png", "a?b.png", "a\"b.png",
+        "a<b.png", "a>b.png", "a|b.png", "a.bc", "a.", "ab", "photo.svg", "photo.jpeg2000",
+    ]
+    for name in bad {
+        assert !is_picture_name(name)
+    }
+}
+
+test "catalog: extension, title and case folding" {
+    assert picture_extension("Photo.JPG") == .Some("jpg")
+    assert picture_extension("a.tar.gz") == .Some("gz")
+    assert picture_extension("plain") == .None
+    assert picture_extension("trailing.") == .None
+    assert picture_title("Sunset.Over.Water.PNG") == "Sunset.Over.Water"
+    assert picture_title("plain") == "plain"
+    assert picture_title("x.gif") == "x"
+    assert lower_ascii("AbC-1.Z") == "abc-1.z"
+    assert lower_ascii("keep-é") == "keep-é"
+}
+
+test "catalog: wallpaper ids parse strictly" {
+    assert parse_wallpaper_id("scene:aurora") == .Some(WallpaperRef { kind: .Scene, key: "aurora" })
+    assert parse_wallpaper_id("scene:nebula") == .Some(WallpaperRef { kind: .Scene, key: "nebula" })
+    assert parse_wallpaper_id("picture:photo.png") == .Some(WallpaperRef { kind: .Picture, key: "photo.png" })
+    let bad = ["", "scene:", "scene:unknown", "scene: aurora", "picture:", "picture:../x.png", "picture:notes.txt", "video:aurora", "aurora", "scene:aurora "]
+    for id in bad {
+        assert parse_wallpaper_id(id) is .None
+    }
+    assert default_wallpaper() == "scene:aurora"
+}
+
+test "catalog: library sorts pictures case-insensitively and drops junk" {
+    let lib = Library.from_names(["b.png", "A.png", "notes.txt", "c.JPG", "a.png", "bad/name.png", "z.webp", "m.bmp"])
+    assert lib.pictures.len() == 6u64
+    assert lib.pictures[0] == "A.png"
+    assert lib.pictures[1] == "a.png"
+    assert lib.pictures[2] == "b.png"
+    assert lib.pictures[3] == "c.JPG"
+    assert lib.pictures[4] == "m.bmp"
+    assert lib.pictures[5] == "z.webp"
+    let entries = lib.entries()
+    assert entries.len() == 9u64
+    assert entries[0].id() == "scene:aurora"
+    assert entries[1].id() == "scene:dunes"
+    assert entries[2].id() == "scene:nebula"
+    assert entries[3].id() == "picture:A.png"
+    assert entries[3].title == "A"
+    assert entries[3].kind == .Picture
+    assert entries[0].is_animated() && !entries[3].is_animated()
+}
+
+test "catalog: resolve, contains and fallback" {
+    let lib = Library.from_names(["one.png", "two.jpg"])
+    let none = Library.new()
+    assert lib.contains("scene:dunes")
+    assert lib.contains("picture:one.png")
+    assert !lib.contains("picture:missing.png")
+    assert !lib.contains("picture:../two.jpg")
+    assert !lib.contains("scene:unknown")
+    assert !none.contains("picture:one.png")
+    if lib.resolve("scene:dunes") is .Some(w) {
+        assert w.title == "Dune Twilight"
+        assert w.key == "dunes"
+    } else {
+        assert false
+    }
+    if lib.resolve("picture:two.jpg") is .Some(w) {
+        assert w.title == "two"
+        assert w.key == "two.jpg"
+    } else {
+        assert false
+    }
+    assert lib.resolve("picture:missing.png") is .None
+    assert lib.current_or_default("picture:two.jpg") == "picture:two.jpg"
+    assert lib.current_or_default("picture:missing.png") == "scene:aurora"
+    assert none.current_or_default("picture:one.png") == "scene:aurora"
+    assert none.current_or_default("scene:nebula") == "scene:nebula"
+}
+
+test "catalog: next_id walks the library in order and wraps" {
+    let lib = Library.from_names(["one.png", "two.jpg"])
+    assert lib.next_id("scene:aurora") == "scene:dunes"
+    assert lib.next_id("scene:dunes") == "scene:nebula"
+    assert lib.next_id("scene:nebula") == "picture:one.png"
+    assert lib.next_id("picture:one.png") == "picture:two.jpg"
+    assert lib.next_id("picture:two.jpg") == "scene:aurora"
+    assert lib.next_id("picture:missing.png") == "scene:dunes"
+    let none = Library.new()
+    assert none.entries().len() == 3u64
+    assert none.next_id("scene:dunes") == "scene:nebula"
+    assert none.next_id("scene:nebula") == "scene:aurora"
+    assert none.next_id("anything") == "scene:dunes"
+}

@@ -1,0 +1,109 @@
+namespace sarab
+
+/// Human-facing description of a built-in procedural scene.
+@derive(Eq, Show)
+pub struct SceneInfo {
+    pub key: str
+    pub title: str
+    pub subtitle: str
+}
+
+/// Number of built-in procedural scenes.
+pub fn scene_count() -> u64 {
+    3u64
+}
+
+/// Scene metadata by index, or `None` past the end.
+pub fn scene_info_at(i: u64) -> Option<SceneInfo> {
+    if i == 0u64 {
+        .Some(SceneInfo {
+            key: "aurora",
+            title: "Aurora Veil",
+            subtitle: "Emerald and violet light drifting over a polar ridge",
+        })
+    } else if i == 1u64 {
+        .Some(SceneInfo {
+            key: "dunes",
+            title: "Dune Twilight",
+            subtitle: "A low desert sun sinking behind layered dunes",
+        })
+    } else if i == 2u64 {
+        .Some(SceneInfo {
+            key: "nebula",
+            title: "Nebula Drift",
+            subtitle: "Slow violet and teal gas clouds across deep space",
+        })
+    } else {
+        .None
+    }
+}
+
+/// Index of a scene key, or `None` when the key is unknown.
+pub fn scene_index(key: view str) -> Option<u64> {
+    let n = scene_count()
+    for i in 0..n {
+        if scene_info_at(i) is .Some(info) && info.key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Scene metadata by key, or `None` when the key is unknown.
+pub fn scene_info(key: view str) -> Option<SceneInfo> {
+    let idx = scene_index(key)?
+    scene_info_at(idx)
+}
+
+/// Number of `i32` scratch entries `render_scene` needs for a `w` x `h` frame.
+pub fn scene_scratch_len(w: u32, h: u32) -> u64 {
+    12u64 * w.to_u64() + 4u64 * h.to_u64() + 64u64
+}
+
+/// Scratch buffer sized for `render_scene`, zero initialized once and reused across frames.
+pub fn alloc_scratch(w: u32, h: u32) -> Vec<i32> {
+    Vec.filled(scene_scratch_len(w, h), 0i32)
+}
+
+/// Output buffer sized for a `w` x `h` packed-BGRA frame.
+pub fn alloc_frame(w: u32, h: u32) -> Vec<u32> {
+    Vec.filled(w.to_u64() * h.to_u64(), 0u32)
+}
+
+/// Render the scene named `key` at `t_ms` into `out` (packed `0x00RRGGBB`, row-major, `w * h` pixels).
+/// Deterministic for a given key, size and time; performs no allocation. Returns `false` for an
+/// unknown key, empty dimensions, or buffers that are too small.
+pub fn render_scene(key: view str, mut out: [u32], w: u32, h: u32, t_ms: u64, mut scratch: [i32]) -> bool {
+    if w == 0u32 || h == 0u32 {
+        return false
+    }
+    if out.len() < w.to_u64() * h.to_u64() {
+        return false
+    }
+    if scratch.len() < scene_scratch_len(w, h) {
+        return false
+    }
+    let idx = scene_index(key)
+    if idx is .Some(i) {
+        if i == 0u64 {
+            render_aurora(mut out, w, h, t_ms, mut scratch)
+            return true
+        }
+        if i == 1u64 {
+            render_dunes(mut out, w, h, t_ms, mut scratch)
+            return true
+        }
+        if i == 2u64 {
+            render_nebula(mut out, w, h, t_ms, mut scratch)
+            return true
+        }
+    }
+    false
+}
+
+/// `render_scene` for owned `Vec` buffers (used by the worker and the manager previews).
+pub fn render_scene_vec(key: view str, mut out: Vec<u32>, w: u32, h: u32, t_ms: u64, mut scratch: Vec<i32>) -> bool {
+    let out_view = out.view_of_mut()
+    let scratch_view = scratch.view_of_mut()
+    render_scene(key, mut out_view, w, h, t_ms, mut scratch_view)
+}

@@ -1,0 +1,4 @@
+/// Sarab workspace: pure core library, native wallpaper worker, and desktop manager.
+Workspace {
+    members: ["core", "worker", "manager"]
+}

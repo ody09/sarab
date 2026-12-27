@@ -1,0 +1,197 @@
+namespace sarab
+
+// Dune layers, front (0) to back (3).
+const D_BASE_PERMILLE: [i32; 4] = [865, 775, 705, 655]
+const D_AMP1_PERMILLE: [i32; 4] = [52, 58, 45, 30]
+const D_AMP2_PERMILLE: [i32; 4] = [26, 20, 14, 10]
+const D_AMP3_PERMILLE: [i32; 4] = [10, 8, 6, 4]
+const D_CYC1: [u32; 4] = [1, 2, 1, 1]
+const D_CYC2: [u32; 4] = [3, 3, 2, 3]
+const D_CYC3: [u32; 4] = [6, 7, 5, 7]
+const D_DRIFT_MS: [u64; 4] = [47000, 37000, 29000, 23000]
+
+@inline
+priv fn band(y: i32, center: i32, half: i32) -> i32 {
+    let d = y - center
+    let ad = if d < 0i32 { 0i32 - d } else { d }
+    if ad >= half || half <= 0i32 {
+        0i32
+    } else {
+        ((half - ad) * 255i32) / half
+    }
+}
+
+@inline
+priv fn dune_shade(layer: i32, t: u64) -> u32 {
+    if layer == 0i32 {
+        DUNE_SHADE0[t]
+    } else if layer == 1i32 {
+        DUNE_SHADE1[t]
+    } else if layer == 2i32 {
+        DUNE_SHADE2[t]
+    } else {
+        DUNE_SHADE3[t]
+    }
+}
+
+/// Render the Dune Twilight scene. Scratch layout: 4w dune crest tops (front to back) and
+/// w cloud-strength columns (5w entries).
+pub fn render_dunes(mut out: [u32], w: u32, h: u32, t_ms: u64, mut scratch: [i32]) {
+    let hh = h.to_i32()
+    let wu = w.to_u64()
+    let hori = (hh * 620i32) / 1000i32
+    if hori < 1i32 {
+        hori = 1i32
+    }
+
+    // Cloud column strength (Q8: 0..255).
+    let t_c1 = phase_time(t_ms, 14000u64)
+    let t_c2 = 0i32 - phase_time(t_ms, 6500u64)
+    for x in 0..w {
+        let w1 = sin_turns(phase_x(x, w, 3u32) + t_c1)
+        let w2 = sin_turns(phase_x(x, w, 7u32) + t_c2)
+        let raw = 128i32 + ((w1 * 127i32) >> 15i32) + ((w2 * 63i32) >> 15i32)
+        let cq = if raw < 0i32 { 0i32 } else if raw > 255i32 { 255i32 } else { raw }
+        scratch[4u64 * wu + x.to_u64()] = cq
+    }
+
+    // Sky with streaky cloud bands.
+    let c_hi = rgb(112u32, 66u32, 138u32)
+    let c_lo = rgb(255u32, 158u32, 116u32)
+    let band_h1 = (hh * 30i32) / 1000i32
+    let band_h2 = (hh * 42i32) / 1000i32
+    let band_h3 = (hh * 46i32) / 1000i32
+    for y in 0..h {
+        let yi = y.to_i32()
+        let sk_idx = if yi < hori { ((yi * 511i32) / hori).to_u64() } else { 511u64 }
+        let sky = DUNE_SKY[sk_idx]
+        let row = y.to_u64() * wu
+        let b0 = (band(yi, (hh * 11i32) / 100i32, band_h1) * 150i32) >> 8i32
+        let b1 = (band(yi, (hh * 23i32) / 100i32, band_h2) * 205i32) >> 8i32
+        let b2 = (band(yi, (hh * 36i32) / 100i32, band_h3) * 235i32) >> 8i32
+        let b3 = (band(yi, (hh * 475i32) / 1000i32, band_h2) * 190i32) >> 8i32
+        let rf = if b0 > b1 { b0 } else { b1 }
+        if b2 > rf {
+            rf = b2
+        }
+        if b3 > rf {
+            rf = b3
+        }
+        if rf <= 0i32 {
+            for x in 0..w {
+                out[row + x.to_u64()] = sky
+            }
+        } else {
+            let lit = if yi < hori { (yi * 256i32) / hori } else { 256i32 }
+            let ccol = mix_color(c_hi, c_lo, lit.to_u32())
+            for x in 0..w {
+                let k = (rf * scratch[4u64 * wu + x.to_u64()]) >> 8i32
+                let col = if k <= 0i32 { sky } else { mix_color(sky, ccol, k.to_u32()) }
+                out[row + x.to_u64()] = col
+            }
+        }
+    }
+
+    let stars = 0u32
+    if h >= 200u32 {
+        stars = 46u32
+    }
+    draw_stars(mut out, w, h, t_ms, stars, 27u32, 0x44554e45u32)
+
+    // Sun: warm disc with a wide additive glow, drawn over sky and clouds.
+    let sx = (w / 2u32).to_i32()
+    let sy = (hh * 585i32) / 1000i32
+    let r = (hh * 68i32) / 1000i32
+    if r < 12i32 {
+        r = 12i32
+    }
+    let gr = r * 7i32
+    let r2 = r * r
+    let gr2 = gr * gr
+    for y in 0..h {
+        let yi = y.to_i32()
+        let dy = yi - sy
+        if dy < 0i32 - gr || dy > r {
+            continue
+        }
+        let x0 = sx - gr
+        if x0 < 0i32 {
+            x0 = 0i32
+        }
+        let x1 = sx + gr
+        if x1 > (w.to_i32() - 1i32) {
+            x1 = w.to_i32() - 1i32
+        }
+        let row = y.to_u64() * wu
+        let dy2 = dy * dy
+        for xi in x0..=x1 {
+            let dx = xi - sx
+            let d2 = dx * dx + dy2
+            if d2 <= r2 {
+                let dist = d2.to_u32().isqrt()
+                let t = (dist * 31u32) / r.to_u32()
+                if t > 31u32 {
+                    t = 31u32
+                }
+                out[row + xi.to_u64()] = SUN_DISC[t.to_u64()]
+            } else if d2 <= gr2 {
+                let dist = d2.to_u32().isqrt()
+                let g = (dist * 63u32) / gr.to_u32()
+                if g > 63u32 {
+                    g = 63u32
+                }
+                let idx = row + xi.to_u64()
+                out[idx] = add_color(out[idx], SUN_GLOW[g.to_u64()])
+            }
+        }
+    }
+
+    // Dune crests.
+    for l in 0..4u64 {
+        let li = l.to_i32()
+        let base_px = (hh * D_BASE_PERMILLE[l]) / 1000i32
+        let amp1 = (hh * D_AMP1_PERMILLE[l]) / 1000i32
+        let amp2 = (hh * D_AMP2_PERMILLE[l]) / 1000i32
+        let amp3 = (hh * D_AMP3_PERMILLE[l]) / 1000i32
+        let tp_raw = phase_time(t_ms, D_DRIFT_MS[l])
+        let tp = if (l & 1u64) == 0u64 { 0i32 - tp_raw } else { tp_raw }
+        for x in 0..w {
+            let s1 = phase_x(x, w, D_CYC1[l])
+            let s2 = phase_x(x, w, D_CYC2[l])
+            let s3 = phase_x(x, w, D_CYC3[l])
+            let crest = base_px + scale_q15(amp1, sin_turns(s1 + tp + li * 193i32)) + scale_q15(amp2, sin_turns(s2 + (0i32 - tp) + li * 311i32)) + scale_q15(amp3, sin_turns(s3 + tp * 2i32 + li * 577i32))
+            scratch[l * wu + x.to_u64()] = crest
+        }
+    }
+
+    // Shade dunes, front-most layer first.
+    let top_u = (h * 60u32) / 100u32
+    for y in top_u..h {
+        let yi = y.to_i32()
+        let row = y.to_u64() * wu
+        for x in 0..w {
+            let xidx = x.to_u64()
+            let layer = -1i32
+            let cy = 0i32
+            if yi >= scratch[xidx] {
+                layer = 0i32
+                cy = scratch[xidx]
+            } else if yi >= scratch[wu + xidx] {
+                layer = 1i32
+                cy = scratch[wu + xidx]
+            } else if yi >= scratch[2u64 * wu + xidx] {
+                layer = 2i32
+                cy = scratch[2u64 * wu + xidx]
+            } else if yi >= scratch[3u64 * wu + xidx] {
+                layer = 3i32
+                cy = scratch[3u64 * wu + xidx]
+            }
+            if layer < 0i32 {
+                continue
+            }
+            let span = hh - cy
+            let t = if span > 0i32 { ((yi - cy) * 63i32) / span } else { 0i32 }
+            out[row + xidx] = dune_shade(layer, t.to_u64())
+        }
+    }
+}

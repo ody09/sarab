@@ -1,0 +1,32 @@
+/// Unit tests for pixel byte-order conversion helpers.
+namespace sarab
+
+test "pixels: bgra_to_rgba and rgba_to_bgra round-trip" {
+    let src: [u32; 3] = [rgb(0x11u32, 0x22u32, 0x33u32), rgb(0xffu32, 0x00u32, 0x80u32), rgb(0u32, 0u32, 0u32)]
+    let bytes: [u8; 12] = [0u8; 12]
+    assert bgra_to_rgba(src, mut bytes)
+    assert bytes[0] == 0x11u8 && bytes[1] == 0x22u8 && bytes[2] == 0x33u8 && bytes[3] == 255u8
+    assert bytes[4] == 0xffu8 && bytes[5] == 0x00u8 && bytes[6] == 0x80u8 && bytes[7] == 255u8
+    assert bytes[8] == 0u8 && bytes[9] == 0u8 && bytes[10] == 0u8 && bytes[11] == 255u8
+    let back: [u32; 3] = [0u32; 3]
+    assert rgba_to_bgra(bytes, mut back)
+    for i in 0..3u64 {
+        assert back[i] == src[i]
+    }
+}
+
+test "pixels: conversion helpers reject undersized or ragged buffers" {
+    let src: [u32; 2] = [0x00112233u32, 0x00445566u32]
+    let small: [u8; 7] = [0u8; 7]
+    assert !bgra_to_rgba(src, mut small)
+    let ok: [u8; 8] = [0u8; 8]
+    assert bgra_to_rgba(src, mut ok)
+    let ragged: [u8; 7] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let out: [u32; 2] = [0u32; 2]
+    assert !rgba_to_bgra(ragged, mut out)
+    let too_small: [u32; 1] = [0u32; 1]
+    assert !rgba_to_bgra(ok, mut too_small)
+    assert pixel_from_rgba([10u8, 20u8, 30u8, 255u8]) == rgb(10u32, 20u32, 30u32)
+    let tiny: [u8; 2] = [10u8, 20u8]
+    assert pixel_from_rgba(tiny) == 0u32
+}

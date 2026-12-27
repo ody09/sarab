@@ -1,0 +1,190 @@
+namespace sarab
+
+/// Internal render resolution relative to a monitor's physical pixels.
+@derive(Copy, Eq, Show)
+pub enum Quality {
+    Low
+    Balanced
+    High
+}
+
+pub const FPS_MIN: u32 = 1u32
+pub const FPS_MAX: u32 = 60u32
+pub const DEFAULT_FPS: u32 = 30u32
+
+pub fn Quality.scale_permille(q: Quality) -> u32 {
+    match q {
+        .Low => 500u32
+        .Balanced => 667u32
+        .High => 1000u32
+    }
+}
+
+pub fn Quality.key(q: Quality) -> str {
+    match q {
+        .Low => "low"
+        .Balanced => "balanced"
+        .High => "high"
+    }
+}
+
+pub fn parse_quality(key: view str) -> Quality {
+    if key == "low" {
+        .Low
+    } else if key == "high" {
+        .High
+    } else {
+        .Balanced
+    }
+}
+
+/// Render buffer size for a monitor of `mon_w` x `mon_h` physical pixels.
+/// Never smaller than 64x64 and never larger than the monitor itself.
+pub fn scaled_size(q: Quality, mon_w: u32, mon_h: u32) -> (u32, u32) {
+    if mon_w == 0u32 || mon_h == 0u32 {
+        return (0u32, 0u32)
+    }
+    let permille = q.scale_permille().to_u64()
+    let raw_w = (mon_w.to_u64() * permille + 500u64) / 1000u64
+    let raw_h = (mon_h.to_u64() * permille + 500u64) / 1000u64
+    let mut_w = if raw_w < 64u64 { 64u64 } else if raw_w > mon_w.to_u64() { mon_w.to_u64() } else { raw_w }
+    let mut_h = if raw_h < 64u64 { 64u64 } else if raw_h > mon_h.to_u64() { mon_h.to_u64() } else { raw_h }
+    if mon_w.to_u64() < 64u64 {
+        mut_w = mon_w.to_u64()
+    }
+    if mon_h.to_u64() < 64u64 {
+        mut_h = mon_h.to_u64()
+    }
+    if mut_w == 0u64 {
+        mut_w = 1u64
+    }
+    if mut_h == 0u64 {
+        mut_h = 1u64
+    }
+    (mut_w.to_u32(), mut_h.to_u32())
+}
+
+pub fn normalize_fps(fps: u32) -> u32 {
+    if fps < FPS_MIN {
+        FPS_MIN
+    } else if fps > FPS_MAX {
+        FPS_MAX
+    } else {
+        fps
+    }
+}
+
+/// Persisted user settings (`config.json`).
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub fps: u32
+    pub quality: Quality
+    pub pause_fullscreen: bool
+    pub pause_battery: bool
+    pub user_paused: bool
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        fps: DEFAULT_FPS,
+        quality: .Low,
+        pause_fullscreen: true,
+        pause_battery: true,
+        user_paused: false,
+    }
+}
+
+/// Clamp numeric fields into their supported ranges.
+pub fn Config.normalized(c: Config) -> Config {
+    Config {
+        fps: normalize_fps(c.fps),
+        quality: c.quality,
+        pause_fullscreen: c.pause_fullscreen,
+        pause_battery: c.pause_battery,
+        user_paused: c.user_paused,
+    }
+}
+
+/// Escape a string for inclusion in JSON double quotes.
+pub fn escape_json(s: view str) -> str {
+    let out: str = ""
+    let one = std.bytes.Bytes.with_capacity(4u64)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34u8 {
+            out.push("\\\"")
+        } else if c == 92u8 {
+            out.push("\\\\")
+        } else if c == 10u8 {
+            out.push("\\n")
+        } else if c == 13u8 {
+            out.push("\\r")
+        } else if c == 9u8 {
+            out.push("\\t")
+        } else if c < 32u8 {
+            let hex = "0123456789abcdef"
+            out.push("\\u00")
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 15u8).to_u64()))
+        } else if c < 128u8 {
+            out.push_byte(c)
+        } else {
+            // Copy raw UTF-8 bytes through a one-byte builder.
+            one.push_byte(c)
+            out.push(one.to_str() ?? "")
+            one.clear()
+        }
+    }
+    out
+}
+
+/// Decode `config.json` text; missing fields take defaults and unknown fields are ignored.
+pub fn decode_config(text: str) -> Config {
+    config_from_json(text) ?? Config.default()
+}
+
+priv fn config_from_json(text: str) -> Config fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let d = Config.default()
+    let fps_v = match c.get_field("fps")? {
+        .Some(f) => f.as_i64()?,
+        .None => d.fps.to_i64(),
+    }
+    let quality_v = match c.get_field("quality")? {
+        .Some(f) => f.as_str()?,
+        .None => Quality.key(d.quality),
+    }
+    let fullscreen_v = match c.get_field("pause_fullscreen")? {
+        .Some(f) => f.as_bool()?,
+        .None => d.pause_fullscreen,
+    }
+    let battery_v = match c.get_field("pause_battery")? {
+        .Some(f) => f.as_bool()?,
+        .None => d.pause_battery,
+    }
+    let paused_v = match c.get_field("user_paused")? {
+        .Some(f) => f.as_bool()?,
+        .None => d.user_paused,
+    }
+    Config {
+        fps: normalize_fps(if fps_v < 0i64 { 0u32 } else if fps_v > 1000i64 { 1000u32 } else { fps_v.to_u32() }),
+        quality: parse_quality(quality_v),
+        pause_fullscreen: fullscreen_v,
+        pause_battery: battery_v,
+        user_paused: paused_v,
+    }
+}
+
+/// Render settings as pretty, hand-editable JSON.
+pub fn encode_config(c: Config) -> str {
+    let cc = c.normalized()
+    "{\n  \"schema\": 1,\n  \"fps\": ${cc.fps},\n  \"quality\": \"${Quality.key(cc.quality)}\",\n  \"pause_fullscreen\": ${show_bool(cc.pause_fullscreen)},\n  \"pause_battery\": ${show_bool(cc.pause_battery)},\n  \"user_paused\": ${show_bool(cc.user_paused)}\n}\n"
+}
+
+pub fn show_bool(b: bool) -> str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}

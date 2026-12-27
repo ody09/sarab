@@ -1,0 +1,32 @@
+namespace sarab
+
+/// File holding the last chosen wallpaper id, kept apart from `config.json` so
+/// user settings stay copyable plain data.
+pub const SELECTION_FILE: str = "selection.json"
+
+/// Parse `{"wallpaper": "scene:aurora"}`. Missing, malformed or syntactically
+/// invalid ids yield the built-in default; library membership is checked by the caller.
+pub fn decode_selection(text: view str) -> str {
+    let c = std.json.Cursor.new(text)
+    let found = match (try c.get_field("wallpaper")) {
+        .Ok(.Some(f)) => match (try f.as_str()) {
+            .Ok(v) => v,
+            .Err(_) => "",
+        },
+        .Ok(.None) => "",
+        .Err(_) => "",
+    }
+    if parse_wallpaper_id(found) is .Some(_) {
+        found.clone()
+    } else {
+        default_wallpaper()
+    }
+}
+
+/// Encode a wallpaper id as hand-editable JSON; unknown ids fall back to the default.
+pub fn encode_selection(id: view str) -> str {
+    if parse_wallpaper_id(id) is .None {
+        return encode_selection(default_wallpaper())
+    }
+    "{\n  \"wallpaper\": \"${escape_json(id)}\"\n}\n"
+}

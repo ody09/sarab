@@ -1,0 +1,250 @@
+namespace sarab
+
+@derive(Copy, Eq, Show)
+pub enum WallpaperKind {
+    Scene
+    Picture
+}
+
+/// One wallpaper the library can show. `key` is a scene key (`aurora`) or a picture file name.
+pub struct Wallpaper {
+    pub kind: WallpaperKind
+    pub key: str
+    pub title: str
+}
+
+@derive(Eq, Show)
+pub struct WallpaperRef {
+    pub kind: WallpaperKind
+    pub key: str
+}
+
+pub fn Wallpaper.id(w: Wallpaper) -> str {
+    match w.kind {
+        .Scene => "scene:${w.key}"
+        .Picture => "picture:${w.key}"
+    }
+}
+
+pub fn Wallpaper.is_animated(w: Wallpaper) -> bool {
+    match w.kind {
+        .Scene => true
+        .Picture => false
+    }
+}
+
+const PICTURE_EXTENSIONS: [str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"]
+
+/// Lowercase ASCII letters, leaving all other bytes untouched.
+pub fn lower_ascii(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Extension after the last dot (lowercase, without the dot), or `None`.
+pub fn picture_extension(name: view str) -> Option<str> {
+    let n = name.len()
+    if n < 3u64 {
+        return .None
+    }
+    let dot: i64 = -1i64
+    let i: u64 = 1u64
+    while i < n {
+        if name.byte(i) == 46u8 {
+            dot = i.to_i64()
+        }
+        i += 1u64
+    }
+    if dot < 0i64 {
+        return .None
+    }
+    let d = dot.to_u64()
+    if d + 1u64 >= n {
+        return .None
+    }
+    .Some(lower_ascii(name[d + 1u64..]))
+}
+
+/// True when `name` is a safe, plain picture file name with a supported extension.
+pub fn is_picture_name(name: view str) -> bool {
+    let n = name.len()
+    if n < 5u64 || n > 200u64 {
+        return false
+    }
+    if name.starts_with(".") || name.starts_with(" ") || name.ends_with(" ") || name.ends_with(".") {
+        return false
+    }
+    for c: u32 in name.chars() {
+        if c < 32u32 || c == 127u32 {
+            return false
+        }
+        if c == 47u32 || c == 92u32 || c == 58u32 || c == 42u32 || c == 63u32 || c == 34u32 || c == 60u32 || c == 62u32 || c == 124u32 {
+            return false
+        }
+    }
+    if picture_extension(name) is .Some(ext) {
+        for allowed in PICTURE_EXTENSIONS {
+            if ext == allowed {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Display title of a picture: its file name without the extension.
+pub fn picture_title(name: view str) -> str {
+    let n = name.len()
+    let dot: i64 = -1i64
+    let i: u64 = 1u64
+    while i < n {
+        if name.byte(i) == 46u8 {
+            dot = i.to_i64()
+        }
+        i += 1u64
+    }
+    if dot > 0i64 {
+        let stem: str = name[0..dot.to_u64()]
+        if stem.len() > 0u64 {
+            return stem
+        }
+    }
+    name.clone()
+}
+
+/// Parse `scene:<key>` or `picture:<file name>`.
+pub fn parse_wallpaper_id(id: view str) -> Option<WallpaperRef> {
+    if id.starts_with("scene:") {
+        let key = id[6..].clone()
+        if key.len() == 0u64 || scene_index(key) is .None {
+            return .None
+        }
+        return .Some(WallpaperRef { kind: .Scene, key: key })
+    }
+    if id.starts_with("picture:") {
+        let key = id[8..].clone()
+        if !is_picture_name(key) {
+            return .None
+        }
+        return .Some(WallpaperRef { kind: .Picture, key: key })
+    }
+    .None
+}
+
+pub fn default_wallpaper() -> str {
+    "scene:aurora"
+}
+
+/// The user's known wallpapers: built-in scenes followed by pictures sorted by name.
+pub struct Library {
+    pub pictures: Vec<str>
+}
+
+pub fn Library.new() -> Library {
+    Library { pictures: Vec.new() }
+}
+
+/// Build a library from a directory listing; invalid file names are ignored.
+pub fn Library.from_names(names: [str]) -> Library {
+    let clean: Vec<str> = []
+    for i in 0..names.len() {
+        let n = names[i]
+        if is_picture_name(n) {
+            clean.push(n.clone())
+        }
+    }
+    clean.sort_by({ a, b => compare_names_ci(a, b) })
+    Library { pictures: clean }
+}
+
+/// Case-insensitive comparison on lowercase ASCII names, with a case-sensitive tie break.
+priv fn compare_names_ci(a: str, b: str) -> Ordering {
+    let la = lower_ascii(a)
+    let lb = lower_ascii(b)
+    let c = std.text.cmp(la, lb)
+    if c is .Equal {
+        std.text.cmp(a, b)
+    } else {
+        c
+    }
+}
+
+pub fn Library.entries(lib: Library) -> Vec<Wallpaper> {
+    let out: Vec<Wallpaper> = []
+    for i in 0..scene_count() {
+        if scene_info_at(i) is .Some(info) {
+            out.push(Wallpaper { kind: .Scene, key: info.key, title: info.title })
+        }
+    }
+    for name in lib.pictures {
+        out.push(Wallpaper { kind: .Picture, key: name.clone(), title: picture_title(name) })
+    }
+    out
+}
+
+/// Find an entry by full wallpaper id; pictures must be present in the library.
+pub fn Library.resolve(lib: Library, id: view str) -> Option<Wallpaper> {
+    let parsed = parse_wallpaper_id(id)?
+    match parsed.kind {
+        .Scene => {
+            let info = scene_info(parsed.key)?
+            .Some(Wallpaper { kind: .Scene, key: parsed.key, title: info.title })
+        }
+        .Picture => {
+            for name in lib.pictures {
+                if name == parsed.key {
+                    let key: str = name.clone()
+                    let title = picture_title(name)
+                    return .Some(Wallpaper { kind: .Picture, key: key, title: title })
+                }
+            }
+            .None
+        }
+    }
+}
+
+pub fn Library.contains(lib: Library, id: view str) -> bool {
+    if lib.resolve(id) is .Some(_) {
+        true
+    } else {
+        false
+    }
+}
+
+/// `id` when the library can show it, otherwise the built-in default.
+pub fn Library.current_or_default(lib: Library, id: view str) -> str {
+    if lib.contains(id) {
+        return id.to_owned()
+    }
+    default_wallpaper()
+}
+
+/// Wallpaper after `current` in library order, wrapping around.
+pub fn Library.next_id(lib: Library, current: view str) -> str {
+    let list = lib.entries()
+    let n = list.len()
+    if n == 0u64 {
+        return default_wallpaper()
+    }
+    let cur = lib.current_or_default(current)
+    let found: bool = false
+    let next_index: u64 = 0u64
+    for i in 0..n {
+        if list[i].id() == cur {
+            next_index = (i + 1u64) % n
+            found = true
+        }
+    }
+    if !found {
+        next_index = 0u64
+    }
+    list[next_index].id()
+}

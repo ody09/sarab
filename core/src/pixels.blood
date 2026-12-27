@@ -1,0 +1,42 @@
+namespace sarab
+
+/// Convert packed BGRA pixels (`0x00RRGGBB`) to straight RGBA bytes for UI textures and PNG output.
+pub fn bgra_to_rgba(pixels: [u32], mut out: [u8]) -> bool {
+    let n = pixels.len()
+    if out.len() < n * 4u64 {
+        return false
+    }
+    for i in 0..n {
+        let c = pixels[i]
+        let o = i * 4u64
+        out[o] = ((c >> 16u32) & 255u32).to_u8()
+        out[o + 1u64] = ((c >> 8u32) & 255u32).to_u8()
+        out[o + 2u64] = (c & 255u32).to_u8()
+        out[o + 3u64] = 255u8
+    }
+    true
+}
+
+/// Convert straight RGBA bytes into packed opaque BGRA pixels.
+pub fn rgba_to_bgra(rgba: [u8], mut out: [u32]) -> bool {
+    let n = rgba.len() / 4u64
+    if rgba.len() % 4u64 != 0u64 || out.len() < n {
+        return false
+    }
+    for i in 0..n {
+        let o = i * 4u64
+        let r = rgba[o].to_u32()
+        let g = rgba[o + 1u64].to_u32()
+        let b = rgba[o + 2u64].to_u32()
+        out[i] = (r << 16u32) | (g << 8u32) | b
+    }
+    true
+}
+
+/// Packed color for a solid opaque RGBA byte quadruple.
+pub fn pixel_from_rgba(rgba: [u8]) -> u32 {
+    if rgba.len() < 3u64 {
+        return 0u32
+    }
+    rgb(rgba[0].to_u32(), rgba[1].to_u32(), rgba[2].to_u32())
+}

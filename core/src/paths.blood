@@ -1,0 +1,36 @@
+namespace sarab
+
+/// File names under the Sarab data directory (`%LOCALAPPDATA%\Sarab`).
+pub const CONFIG_FILE: str = "config.json"
+pub const STATUS_FILE: str = "status.json"
+pub const CONTROL_FILE: str = "control.txt"
+
+/// Directory holding Sarab settings, status and control files.
+pub fn data_dir(local_app_data: view str) -> str {
+    join_path(local_app_data, "Sarab")
+}
+
+/// Default folder scanned for user pictures.
+pub fn pictures_dir(user_profile: view str) -> str {
+    join_path(join_path(user_profile, "Pictures"), "Sarab")
+}
+
+/// Join a directory and a leaf with a backslash, tolerating a trailing separator on `base`.
+pub fn join_path(base: view str, leaf: view str) -> str {
+    if base.len() == 0u64 {
+        return leaf.to_owned()
+    }
+    if base.ends_with("\\") || base.ends_with("/") {
+        "${base}${leaf}"
+    } else {
+        "${base}\\${leaf}"
+    }
+}
+
+pub fn data_file(data: view str, leaf: view str) -> str {
+    join_path(data, leaf)
+}
+
+pub fn picture_path(pictures: view str, name: view str) -> str {
+    join_path(pictures, name)
+}

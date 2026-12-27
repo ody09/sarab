@@ -1,0 +1,109 @@
+namespace sarab
+
+// Curtain parameters, back to front: violet, teal, emerald.
+const A_BASE_PERMILLE: [i32; 3] = [365, 455, 525]
+const A_AMP_A_PERMILLE: [i32; 3] = [55, 46, 62]
+const A_AMP_B_PERMILLE: [i32; 3] = [18, 15, 20]
+const A_HEIGHT_PERMILLE: [i32; 3] = [560, 460, 480]
+const A_HVAR_PERMILLE: [i32; 3] = [130, 110, 100]
+const A_CYCLES_A: [u32; 3] = [1, 2, 2]
+const A_CYCLES_B: [u32; 3] = [3, 5, 4]
+const A_RAY_CYCLES: [u32; 3] = [17, 23, 29]
+const A_AMP_Q: [i32; 3] = [14500, 18500, 26500]
+
+@inline
+priv fn aurora_add(col: u32, yi: i32, base: i32, hgt: i32, ray_amp: i32, pal: [u32]) -> u32 {
+    let dy = base - yi
+    if dy < 0i32 || dy >= hgt {
+        return col
+    }
+    let ti = ((dy * 255i32) / hgt).to_u64()
+    let iq = (AURORA_PROF[ti] * ray_amp) >> 15i32
+    add_color(col, scale_color(pal[ti >> 1u64], iq))
+}
+
+/// Render the Aurora Veil scene. Scratch layout: 3w curtain bases, 3w heights, 3w ray
+/// intensities, w back-ridge tops, w front-ridge tops (11w entries).
+pub fn render_aurora(mut out: [u32], w: u32, h: u32, t_ms: u64, mut scratch: [i32]) {
+    let hh = h.to_i32()
+    let wu = w.to_u64()
+    let t_base_a = phase_time(t_ms, 11000u64)
+    let t_base_b = phase_time(t_ms, 7000u64)
+    let t_h = phase_time(t_ms, 9000u64)
+    let t_ray_b = phase_time(t_ms, 5600u64)
+    for c in 0..3u64 {
+        let ci = c.to_i32()
+        let base_px = (hh * A_BASE_PERMILLE[c]) / 1000i32
+        let amp_a = (hh * A_AMP_A_PERMILLE[c]) / 1000i32
+        let amp_b = (hh * A_AMP_B_PERMILLE[c]) / 1000i32
+        let hgt_px = (hh * A_HEIGHT_PERMILLE[c]) / 1000i32
+        let hvar_px = (hh * A_HVAR_PERMILLE[c]) / 1000i32
+        let ray_amp = A_AMP_Q[c]
+        let cyc_a = A_CYCLES_A[c]
+        let cyc_b = A_CYCLES_B[c]
+        let cyc_r = A_RAY_CYCLES[c]
+        for x in 0..w {
+            let sx = phase_x(x, w, cyc_a)
+            let sx2 = phase_x(x, w, cyc_b)
+            let sr = phase_x(x, w, cyc_r)
+            let wave_a = sin_turns(sx + t_base_a + ci * 290i32)
+            let wave_b = sin_turns(sx2 + t_base_b + ci * 170i32)
+            let wave_h = sin_turns(sx2 + t_h + ci * 410i32)
+            let base = base_px + scale_q15(amp_a, wave_a) + scale_q15(amp_b, wave_b) + scale_q15((hh * 6i32) / 1000i32, sin_turns(sr + t_ray_b + ci * 77i32))
+            let hgt = hgt_px + scale_q15(hvar_px, wave_h) + scale_q15(hvar_px / 2i32, sin_turns(sx + (0i32 - t_h) + ci * 130i32))
+            let clamp_hgt = if hgt < 16i32 { 16i32 } else { hgt }
+            let r1 = sin_turns(sr + t_base_a * 9i32 + ci * 121i32)
+            let r2 = sin_turns(phase_x(x, w, 1u32) + t_ray_b + ci * 201i32)
+            let raw_rq = 20480i32 + ((r1 * 12500i32) >> 15i32) + ((r2 * 6000i32) >> 15i32)
+            let rq = if raw_rq > 32767i32 { 32767i32 } else if raw_rq < 1024i32 { 1024i32 } else { raw_rq }
+            let xidx = x.to_u64()
+            scratch[xidx + c * wu] = base
+            scratch[(3u64 + c) * wu + xidx] = clamp_hgt
+            scratch[(6u64 + c) * wu + xidx] = (rq * ray_amp) >> 15i32
+        }
+    }
+    let rb_base = (hh * 790i32) / 1000i32
+    let rb_a = (hh * 34i32) / 1000i32
+    let rb_b = (hh * 15i32) / 1000i32
+    let rb_c = (hh * 6i32) / 1000i32
+    let rf_base = (hh * 900i32) / 1000i32
+    let rf_a = (hh * 26i32) / 1000i32
+    let rf_b = (hh * 12i32) / 1000i32
+    let rf_c = (hh * 5i32) / 1000i32
+    for x in 0..w {
+        let s1 = phase_x(x, w, 2u32)
+        let s2 = phase_x(x, w, 7u32)
+        let s3 = phase_x(x, w, 13u32)
+        let back = rb_base + scale_q15(rb_a, sin_turns(s1 + 130i32)) + scale_q15(rb_b, sin_turns(s2 + 420i32)) + scale_q15(rb_c, sin_turns(s3 + 810i32))
+        let front_raw = rf_base + scale_q15(rf_a, sin_turns(s2 + 300i32)) + scale_q15(rf_b, sin_turns(s3 + 120i32)) + scale_q15(rf_c, sin_turns(phase_x(x, w, 19u32) + 500i32))
+        let front = if front_raw < back + 4i32 { back + 4i32 } else { front_raw }
+        let xidx = x.to_u64()
+        scratch[9u64 * wu + xidx] = back
+        scratch[10u64 * wu + xidx] = front
+    }
+    draw_stars(mut out, w, h, t_ms, 170u32, 82u32, 0x4155524fu32)
+    for y in 0..h {
+        let yi = y.to_i32()
+        let sky = row_sample(AURORA_SKY, y, h)
+        let row = y.to_u64() * wu
+        for x in 0..w {
+            let xidx = x.to_u64()
+            let col = sky
+            col = aurora_add(col, yi, scratch[xidx], scratch[3u64 * wu + xidx], scratch[6u64 * wu + xidx], AURORA_VIOLET)
+            col = aurora_add(col, yi, scratch[wu + xidx], scratch[4u64 * wu + xidx], scratch[7u64 * wu + xidx], AURORA_TEAL)
+            col = aurora_add(col, yi, scratch[2u64 * wu + xidx], scratch[5u64 * wu + xidx], scratch[8u64 * wu + xidx], AURORA_EMERALD)
+            let rb = scratch[9u64 * wu + xidx]
+            let rf = scratch[10u64 * wu + xidx]
+            if yi >= rf {
+                let span = hh - rf
+                let t = if span > 0i32 { ((yi - rf) * 256i32) / span } else { 0i32 }
+                col = mix_color(rgb(5u32, 7u32, 19u32), rgb(1u32, 2u32, 6u32), t.to_u32())
+            } else if yi >= rb {
+                let span = hh - rb
+                let t = if span > 0i32 { ((yi - rb) * 256i32) / span } else { 0i32 }
+                col = mix_color(rgb(14u32, 18u32, 44u32), rgb(4u32, 6u32, 16u32), t.to_u32())
+            }
+            out[row + xidx] = col
+        }
+    }
+}

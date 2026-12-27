@@ -1,0 +1,6 @@
+namespace sarab.manager
+
+pub fn main() -> u8 {
+    std.sys.Stdio.write_out("sarab manager\n").ok()
+    0u8
+}

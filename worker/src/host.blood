@@ -1,0 +1,32 @@
+namespace sarab.worker
+
+/// Low-level C ABI implemented in `platform/win32_host.c`.
+extern service HostSarab {
+    fn create() -> u64 = "sarab_host_create"
+    fn destroy(h: u64) = "sarab_host_destroy"
+    fn poll(h: u64, timeout_ms: u32) -> u32 = "sarab_host_poll"
+    fn monitor_count(h: u64) -> u32 = "sarab_host_monitor_count"
+    fn monitor_rect(h: u64, index: u32, @ptr mut out: [i32]) -> i32 = "sarab_host_monitor_rect"
+    fn monitor_primary(h: u64, index: u32) -> i32 = "sarab_host_monitor_primary"
+    fn monitor_generation(h: u64) -> u32 = "sarab_host_monitor_generation"
+    fn present(h: u64, monitor: u32, @ptr pixels: [u32], w: i32, height: i32) -> i32 = "sarab_host_present"
+    fn pause_flags(h: u64) -> u32 = "sarab_host_pause_flags"
+    fn set_user_paused(h: u64, paused: i32) -> i32 = "sarab_host_set_user_paused"
+    fn set_tray(h: u64, tip: [u8], user_paused: i32, flags: u32) -> i32 = "sarab_host_set_tray"
+    fn embed_mode(h: u64, mut buf: [u8]) -> i32 = "sarab_host_embed_mode"
+    fn open_manager(h: u64) -> i32 = "sarab_host_open_manager"
+    fn reembed(h: u64) -> i32 = "sarab_host_reembed"
+    fn memory_bytes(h: u64) -> u64 = "sarab_host_memory_bytes"
+    fn private_bytes(h: u64) -> u64 = "sarab_host_private_bytes"
+    fn unix_time(h: u64) -> u64 = "sarab_host_unix_time"
+    fn pid(h: u64) -> u32 = "sarab_host_pid"
+    fn probe_info(h: u64, mut buf: [u8]) -> i32 = "sarab_host_probe_info"
+}
+
+/// Event bits returned by `HostSarab.poll`.
+pub const EV_QUIT: u32 = 1u32
+pub const EV_NEXT: u32 = 2u32
+pub const EV_TOGGLE_PAUSE: u32 = 4u32
+pub const EV_REEMBED: u32 = 8u32
+pub const EV_MONITORS: u32 = 16u32
+pub const EV_REPAINT: u32 = 32u32

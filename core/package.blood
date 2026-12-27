@@ -1,0 +1,8 @@
+/// Pure Sarab core: catalog, settings, control protocol, status, procedural scenes and pixel conversion.
+Package {
+    name: "sarab"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: [.Env, .Fs]
+}

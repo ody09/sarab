@@ -1,0 +1,21 @@
+/// Lightweight Sarab wallpaper worker: Win32 desktop host behind icons, procedural scenes, picture rendering.
+Package {
+    name: "sarab.worker"
+    version: "0.1.0"
+    entry: "sarab.worker.main"
+    src: "src"
+    deps: [
+        Dep { name: "sarab" }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["sarab_*"]
+        windows: Link {
+            c_sources: ["platform/win32_host.c"]
+            include_dirs: ["platform"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00"]
+            libs: ["user32", "gdi32", "shell32", "wtsapi32", "dwmapi", "advapi32", "ole32", "winmm"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

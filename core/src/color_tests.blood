@@ -1,0 +1,105 @@
+/// Unit tests for `core/src/color.blood` and the baked lookup tables.
+namespace sarab
+
+test "color: rgb packing and channel extraction round-trip" {
+    let c = rgb(0x12u32, 0x34u32, 0x56u32)
+    assert c == 0x00123456u32
+    assert red(c) == 0x12u32 && green(c) == 0x34u32 && blue(c) == 0x56u32
+    assert (c & 0xff000000u32) == 0u32
+    assert rgb(255u32, 255u32, 255u32) == 0x00ffffffu32
+    assert rgb(0u32, 0u32, 0u32) == 0u32
+    assert pack_i32(300i32, -5i32, 128i32) == rgb(255u32, 0u32, 128u32)
+    assert clamp255(-100i32) == 0u32 && clamp255(0i32) == 0u32 && clamp255(128i32) == 128u32 && clamp255(255i32) == 255u32 && clamp255(999i32) == 255u32
+}
+
+test "color: add_color saturates each channel and scale_color clamps its factor" {
+    assert add_color(rgb(200u32, 100u32, 10u32), rgb(100u32, 100u32, 10u32)) == rgb(255u32, 200u32, 20u32)
+    assert add_color(0u32, rgb(1u32, 2u32, 3u32)) == rgb(1u32, 2u32, 3u32)
+    assert scale_color(rgb(255u32, 128u32, 64u32), 32767i32) == rgb(254u32, 127u32, 63u32)
+    assert scale_color(rgb(255u32, 128u32, 64u32), 0i32) == 0u32
+    assert scale_color(rgb(255u32, 128u32, 64u32), -999i32) == 0u32
+    assert scale_color(rgb(100u32, 100u32, 100u32), 16384i32) == rgb(50u32, 50u32, 50u32)
+    assert scale_color(rgb(255u32, 255u32, 255u32), 99999i32) == scale_color(rgb(255u32, 255u32, 255u32), 32767i32)
+}
+
+test "color: mix_color reaches both endpoints and clamps t" {
+    let a = rgb(10u32, 20u32, 30u32)
+    let b = rgb(210u32, 220u32, 230u32)
+    assert mix_color(a, b, 0u32) == a
+    assert mix_color(a, b, 500u32) == b
+    assert mix_color(a, b, 128u32) == rgb(110u32, 120u32, 130u32)
+    assert mix_color(b, a, 128u32) == rgb(110u32, 120u32, 130u32)
+}
+
+test "color: sin_turns hits quadrant landmarks and wraps any phase" {
+    assert sin_turns(0i32) == 0i32
+    assert sin_turns(256i32) == 32767i32
+    assert sin_turns(512i32) == 0i32
+    assert sin_turns(768i32) == -32767i32
+    assert sin_turns(128i32) == 23170i32
+    assert sin_turns(256i32 + 1024i32) == 32767i32
+    assert sin_turns(256i32 - 2048i32) == 32767i32
+    assert sin_turns(-256i32) == -32767i32
+    let worst = 0i32
+    for i in 0..1024i32 {
+        let v = sin_turns(i)
+        if v > 32767i32 || v < -32767i32 {
+            worst = 1i32
+        }
+        if v != sin_turns(i + 1024i32) {
+            worst = 1i32
+        }
+    }
+    assert worst == 0i32
+}
+
+test "color: hash32 is deterministic and decorrelates neighbors" {
+    assert hash32(0u32) == hash32(0u32)
+    assert hash32(1u32) != hash32(2u32)
+    assert hash32(0xffffffffu32) != hash32(0u32)
+    let seen: Set<u32> = Set.new()
+    for i in 0..256u32 {
+        let h = hash32(i)
+        assert !seen.contains(h)
+        assert seen.insert(h)
+    }
+    assert seen.len() == 256u64
+}
+
+test "color: helpers map phases and table rows at their endpoints" {
+    assert phase_x(0u32, 1920u32, 3u32) == 0i32
+    assert phase_x(1920u32, 1920u32, 3u32) == 3072i32
+    assert phase_x(640u32, 1920u32, 3u32) == 1024i32
+    assert phase_x(10u32, 0u32, 3u32) == 0i32
+    assert phase_time(0u64, 9000u64) == 0i32
+    assert phase_time(9000u64, 9000u64) == 0i32
+    assert phase_time(4500u64, 9000u64) == 512i32
+    assert phase_time(1u64, 0u64) == 0i32
+    assert scale_q15(1000i32, 32767i32) == 999i32
+    assert scale_q15(1000i32, 16384i32) == 500i32
+    assert scale_q15(-1000i32, 16384i32) == -500i32
+    assert row_sample(AURORA_SKY, 0u32, 100u32) == AURORA_SKY[0]
+    assert row_sample(AURORA_SKY, 100u32, 100u32) == AURORA_SKY[255]
+    assert row_sample(AURORA_SKY, 50u32, 100u32) == AURORA_SKY[127]
+    assert row_sample(AURORA_SKY, 10u32, 0u32) == 0u32
+}
+
+test "color: baked tables keep their expected shapes and opaque values" {
+    assert SIN_LUT.len() == 1024u64
+    assert AURORA_PROF.len() == 256u64
+    let peak = 0i32
+    for i in 0..256u64 {
+        if AURORA_PROF[i] > peak {
+            peak = AURORA_PROF[i]
+        }
+        assert AURORA_PROF[i] >= 0i32 && AURORA_PROF[i] <= 32767i32
+    }
+    assert AURORA_PROF[0] == 0i32 && AURORA_PROF[255] == 0i32 && peak > 30000i32
+    assert DUNE_SKY.len() == 512u64
+    assert NEBULA_VIOLET.len() == 256u64 && NEBULA_TEAL.len() == 256u64
+    let tables: [u32; 10] = [AURORA_SKY[255], DUNE_SKY[300], NEBULA_VIOLET[200], NEBULA_TEAL[200], SUN_DISC[10], SUN_GLOW[5], SPACE_BG[100], AURORA_EMERALD[100], DUNE_SHADE0[10], DUNE_SHADE3[10]]
+    for c in tables {
+        assert (c >> 24u32) == 0u32
+        assert c != 0u32
+    }
+}

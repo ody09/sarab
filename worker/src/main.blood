@@ -1,0 +1,799 @@
+/// Sarab wallpaper worker: owns the desktop, renders procedural scenes and pictures, and
+/// answers manager commands through files under `%LOCALAPPDATA%\Sarab`.
+namespace sarab.worker
+
+priv const CONTROL_POLL_NS: u64 = 80_000_000u64
+priv const SCAN_PERIOD_NS: u64 = 3_000_000_000u64
+priv const STATUS_PERIOD_NS: u64 = 900_000_000u64
+priv const GEN_CHECK_NS: u64 = 500_000_000u64
+priv const PAUSED_POLL_MS: u32 = 100u32
+priv const MAX_PICTURE_BYTES: u64 = 160_000_000u64
+
+/// One monitor's render target: geometry, scaled render size and reusable buffers.
+struct Target {
+    index: u32
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+    primary: bool
+    rw: u32
+    rh: u32
+    frame: Vec<u32>
+    scratch: Vec<i32>
+    has_frame: bool
+}
+
+/// All long-lived worker state.
+struct Worker {
+    host: u64
+    data_dir: str
+    pictures_dir: str
+    config_path: str
+    selection_path: str
+    status_path: str
+    control_path: str
+    config: sarab.Config
+    library: sarab.Library
+    current: str
+    scene_key: str
+    title: str
+    targets: Vec<Target>
+    mon_gen: u32
+    picture_active: bool
+    dirty: bool
+    status_now: bool
+    clock_ns: u64
+    last_tick_ns: u64
+    next_frame_ns: u64
+    frames: u64
+    frame_us_avg: u64
+    started_ns: u64
+    last_status_ns: u64
+    last_control_ns: u64
+    last_scan_ns: u64
+    last_gen_ns: u64
+    pid: u64
+    running: bool
+    was_paused: bool
+    tray_flags: u32
+    tray_user: bool
+}
+
+// ---------------------------------------------------------------------------
+// Small utilities
+// ---------------------------------------------------------------------------
+
+priv fn mono_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn frame_interval_ns(fps: u32) -> u64 {
+    let f = sarab.normalize_fps(fps).to_u64()
+    1_000_000_000u64 / f
+}
+
+priv fn pause_mask(w: Worker) -> u32 needs { HostSarab } {
+    let host_flags = HostSarab.pause_flags(w.host)
+    if w.config.user_paused {
+        host_flags | sarab.PAUSE_USER
+    } else {
+        host_flags
+    }
+}
+
+priv fn tray_label(flags: u32) -> str {
+    if (flags & sarab.PAUSE_USER) != 0u32 {
+        "Paused"
+    } else if (flags & sarab.PAUSE_LOCKED) != 0u32 {
+        "Session locked"
+    } else if (flags & sarab.PAUSE_FULLSCREEN) != 0u32 {
+        "Fullscreen app"
+    } else if (flags & sarab.PAUSE_BATTERY) != 0u32 {
+        "Battery saver"
+    } else {
+        "Playing"
+    }
+}
+
+priv fn read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? fallback
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn write_atomic_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    match try std.sys.Fs.write_atomic(path, bytes) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn embed_mode_str(host: u64) -> str needs { HostSarab } {
+    let buf = Vec.filled(24u64, 0u8)
+    let buf_view = buf.view_of_mut()
+    let n = HostSarab.embed_mode(host, mut buf_view)
+    if n <= 0i32 {
+        return "pending"
+    }
+    let len = n.to_u64()
+    if len > 23u64 {
+        return "pending"
+    }
+    let slice = buf.slice(0u64, len)
+    match try std.text.from_utf8_slice(slice.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => "pending",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings and library
+// ---------------------------------------------------------------------------
+
+priv fn write_config(w: Worker) needs { std.sys.Fs } {
+    let _ok = write_atomic_text(w.config_path, sarab.encode_config(w.config))
+}
+
+priv fn save_selection(w: Worker) needs { std.sys.Fs } {
+    let _ok = write_atomic_text(w.selection_path, sarab.encode_selection(w.current))
+}
+
+/// Rescan the pictures folder; returns true when the picture list changed.
+priv fn scan_pictures(mut w: Worker) -> bool needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    match try std.sys.Fs.list(w.pictures_dir) {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind == .File && sarab.is_picture_name(e.name) {
+                    names.push(e.name.clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let fresh = sarab.Library.from_names(names)
+    let same = fresh.pictures.len() == w.library.pictures.len()
+    if same {
+        for i in 0..fresh.pictures.len() {
+            if fresh.pictures[i] != w.library.pictures[i] {
+                same = false
+            }
+        }
+    }
+    if !same {
+        w.library = fresh
+        return true
+    }
+    false
+}
+
+/// Release per-monitor buffers and rebuild them for the current monitor layout and quality.
+priv fn build_targets(mut w: Worker) needs { HostSarab } {
+    let gen = HostSarab.monitor_generation(w.host)
+    let count = HostSarab.monitor_count(w.host)
+    let targets: Vec<Target> = []
+    let rect = Vec.filled(4u64, 0i32)
+    let i: u32 = 0u32
+    while i < count {
+        let rect_view = rect.view_of_mut()
+        let ok = HostSarab.monitor_rect(w.host, i, mut rect_view)
+        if ok == 1i32 && rect[2] > 0i32 && rect[3] > 0i32 {
+            let (rw, rh) = sarab.scaled_size(w.config.quality, rect[2].to_u32(), rect[3].to_u32())
+            if rw > 0u32 && rh > 0u32 {
+                targets.push(Target {
+                    index: i,
+                    x: rect[0],
+                    y: rect[1],
+                    w: rect[2],
+                    h: rect[3],
+                    primary: HostSarab.monitor_primary(w.host, i) == 1i32,
+                    rw: rw,
+                    rh: rh,
+                    frame: sarab.alloc_frame(rw, rh),
+                    scratch: sarab.alloc_scratch(rw, rh),
+                    has_frame: false,
+                })
+            }
+        }
+        i += 1u32
+    }
+    w.targets = targets
+    w.mon_gen = gen
+    w.dirty = true
+}
+
+// ---------------------------------------------------------------------------
+// Picture decoding
+// ---------------------------------------------------------------------------
+
+/// Scale and center-crop decoded RGBA pixels to cover `dst_w` x `dst_h`, emitting packed BGRA.
+priv fn blit_cover_rgba(src: [u8], src_w: u64, src_h: u64, crop_x: u64, crop_y: u64, dst_w: u64, dst_h: u64, mut out: [u32]) {
+    let _ = src_h
+    for y in 0..dst_h {
+        let row = (crop_y + y) * src_w
+        let dst_row = y * dst_w
+        for x in 0..dst_w {
+            let o = (row + crop_x + x) * 4u64
+            let r = src[o].to_u32()
+            let g = src[o + 1u64].to_u32()
+            let b = src[o + 2u64].to_u32()
+            out[dst_row + x] = (r << 16u32) | (g << 8u32) | b
+        }
+    }
+}
+
+priv fn picture_to_frame(img: image.Image, dst_w: u32, dst_h: u32) -> Vec<u32> {
+    let out = sarab.alloc_frame(dst_w, dst_h)
+    if img.w == 0u32 || img.h == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return out
+    }
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let wider = sw * dh >= dw * sh
+    let tw = if wider { std.num.max((sw * dh + sh / 2u64) / sh, dw) } else { dw }
+    let th = if wider { dh } else { std.num.max((sh * dw + sw / 2u64) / sw, dh) }
+    let crop_x = (tw - dw) / 2u64
+    let crop_y = (th - dh) / 2u64
+    let out_view = out.view_of_mut()
+    if tw == sw && th == sh {
+        let pixels = img.pixels.view_of()
+        blit_cover_rgba(pixels, sw, sh, crop_x, crop_y, dw, dh, mut out_view)
+        return out
+    }
+    match try image.resample(img, tw.to_u32(), th.to_u32(), .Lanczos) {
+        .Ok(scaled) => {
+            let pixels = scaled.pixels.view_of()
+            blit_cover_rgba(pixels, tw, th, crop_x, crop_y, dw, dh, mut out_view)
+        }
+        .Err(_) => {}
+    }
+    out
+}
+
+/// Fill every target's frame with the decoded picture for `w.current`; false on decode failure.
+priv fn load_picture_frames(mut w: Worker) -> bool needs { std.sys.Fs } {
+    let name: str = w.current[8..].clone()
+    let path = sarab.picture_path(w.pictures_dir, name)
+    let bytes = match try std.sys.Fs.read_regular_bounded(path, MAX_PICTURE_BYTES) {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    let decoded = match try image.decode(bytes.view_of(), image.Caps.default()) {
+        .Ok(img) => img,
+        .Err(_) => return false,
+    }
+    let n = w.targets.len()
+    let i: u64 = 0u64
+    while i < n {
+        let f = picture_to_frame(decoded, w.targets[i].rw, w.targets[i].rh)
+        w.targets[i].frame = f
+        w.targets[i].has_frame = true
+        i += 1u64
+    }
+    true
+}
+
+/// Resolve `w.current` against the library, set title and scene key, and load picture frames.
+priv fn load_wallpaper_content(mut w: Worker) needs { std.sys.Fs } {
+    let valid = w.library.resolve(w.current)
+    if valid is .None {
+        w.current = sarab.default_wallpaper()
+    }
+    let resolved = w.library.resolve(w.current)
+    let mut_pic = false
+    match resolved {
+        .Some(entry) => {
+            w.title = entry.title.clone()
+            match entry.kind {
+                .Scene => {
+                    w.scene_key = entry.key.clone()
+                    mut_pic = false
+                }
+                .Picture => {
+                    w.scene_key = ""
+                    mut_pic = true
+                }
+            }
+        }
+        .None => {
+            w.current = sarab.default_wallpaper()
+            w.title = "Aurora Veil"
+            w.scene_key = "aurora"
+            mut_pic = false
+        }
+    }
+    w.picture_active = mut_pic
+    if mut_pic {
+        if !load_picture_frames(mut w) {
+            // Broken or unsupported picture: keep the wallpaper usable with the default scene.
+            w.current = sarab.default_wallpaper()
+            w.title = "Aurora Veil"
+            w.scene_key = "aurora"
+            w.picture_active = false
+            w.dirty = true
+            return
+        }
+    }
+    w.dirty = true
+}
+
+/// Pick `id` when the library can show it, persist the choice and load its content.
+priv fn apply_wallpaper(mut w: Worker, id: str) needs { std.sys.Fs } {
+    let chosen = w.library.current_or_default(id)
+    w.current = chosen
+    save_selection(w)
+    load_wallpaper_content(mut w)
+    w.status_now = true
+}
+
+/// Re-read `config.json` and the pictures folder, rebuilding targets when quality changed.
+priv fn reload_settings(mut w: Worker) needs { HostSarab, std.sys.Fs } {
+    let old_quality = w.config.quality
+    let old_user = w.config.user_paused
+    w.config = sarab.decode_config(read_text_or(w.config_path, ""))
+    let _scanned = scan_pictures(mut w)
+    let keep = w.library.current_or_default(w.current)
+    if keep != w.current {
+        w.current = keep
+        save_selection(w)
+    }
+    if w.config.quality != old_quality || w.targets.len() == 0u64 {
+        build_targets(mut w)
+    }
+    load_wallpaper_content(mut w)
+    if w.config.user_paused != old_user {
+        w.last_tick_ns = 0u64
+    }
+    w.status_now = true
+}
+
+// ---------------------------------------------------------------------------
+// Rendering and presentation
+// ---------------------------------------------------------------------------
+
+priv fn render_scene_all(mut w: Worker) {
+    let key = w.scene_key.clone()
+    let t_ms = w.clock_ns / 1_000_000u64
+    let n = w.targets.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rw = w.targets[i].rw
+        let rh = w.targets[i].rh
+        let frame = std.mem.take(mut w.targets[i].frame)
+        let scratch = std.mem.take(mut w.targets[i].scratch)
+        let ok = sarab.render_scene_vec(key, mut frame, rw, rh, t_ms, mut scratch)
+        w.targets[i].frame = frame
+        w.targets[i].scratch = scratch
+        if ok {
+            w.targets[i].has_frame = true
+        }
+        i += 1u64
+    }
+}
+
+priv fn present_all(w: Worker) needs { HostSarab } {
+    let n = w.targets.len()
+    let i: u64 = 0u64
+    while i < n {
+        if w.targets[i].has_frame {
+            let pixels = w.targets[i].frame.view_of()
+            let _ok = HostSarab.present(w.host, w.targets[i].index, pixels, w.targets[i].rw.to_i32(), w.targets[i].rh.to_i32())
+        }
+        i += 1u64
+    }
+}
+
+/// Advance the animation clock, render a scene frame when needed, present every monitor.
+/// Returns the monotonic time after presentation.
+priv fn render_tick(mut w: Worker) -> u64 needs { HostSarab, std.sys.Clock } {
+    let t0 = mono_ns()
+    if !w.picture_active {
+        if w.last_tick_ns == 0u64 {
+            w.last_tick_ns = t0
+        } else if t0 > w.last_tick_ns {
+            let delta = t0 - w.last_tick_ns
+            let capped = if delta > 1_000_000_000u64 { 1_000_000_000u64 } else { delta }
+            w.clock_ns += capped
+            w.last_tick_ns = t0
+        }
+        render_scene_all(mut w)
+    }
+    present_all(w)
+    let t1 = mono_ns()
+    let us = if t1 > t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    w.frame_us_avg = if w.frames == 0u64 { us } else { (w.frame_us_avg * 7u64 + us) / 8u64 }
+    w.frames += 1u64
+    w.dirty = false
+    t1
+}
+
+// ---------------------------------------------------------------------------
+// Status and tray
+// ---------------------------------------------------------------------------
+
+priv fn refresh_tray(w: Worker) needs { HostSarab } {
+    let flags = pause_mask(w)
+    let tip = "Sarab — ${w.title} · ${tray_label(flags)}"
+    let bytes = std.bytes.of_str(tip)
+    let up: i32 = if w.config.user_paused { 1i32 } else { 0i32 }
+    let _p = HostSarab.set_user_paused(w.host, up)
+    let _t = HostSarab.set_tray(w.host, bytes.view_of(), up, flags)
+}
+
+priv fn save_status(mut w: Worker, alive: bool) needs { HostSarab, std.sys.Fs, std.sys.Clock } {
+    let now_ns = mono_ns()
+    let now_unix = HostSarab.unix_time(w.host)
+    let flags = pause_mask(w)
+    let pw: u32 = 0u32
+    let ph: u32 = 0u32
+    for i in 0..w.targets.len() {
+        if w.targets[i].primary || pw == 0u32 {
+            pw = w.targets[i].rw
+            ph = w.targets[i].rh
+        }
+    }
+    let uptime = if now_ns > w.started_ns { (now_ns - w.started_ns) / 1_000_000_000u64 } else { 0u64 }
+    let s = sarab.Status {
+        schema: 1u64,
+        pid: w.pid,
+        running: alive,
+        wallpaper: w.current.clone(),
+        title: w.title.clone(),
+        user_paused: w.config.user_paused,
+        pause_flags: flags,
+        pause_reason: sarab.pause_reason(flags),
+        fps: w.config.fps,
+        frame_us: w.frame_us_avg,
+        frames: w.frames,
+        monitors: w.targets.len().to_u32(),
+        render_width: pw,
+        render_height: ph,
+        embed: embed_mode_str(w.host),
+        memory_bytes: HostSarab.memory_bytes(w.host),
+        private_bytes: HostSarab.private_bytes(w.host),
+        uptime_s: uptime,
+        updated_unix: now_unix,
+    }
+    let _ok = write_atomic_text(w.status_path, sarab.encode_status(s))
+    w.last_status_ns = now_ns
+    w.status_now = false
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+priv fn handle_command(mut w: Worker, move cmd: sarab.Command) needs { HostSarab, std.sys.Fs } {
+    match cmd {
+        .Set { wallpaper } => {
+            apply_wallpaper(mut w, wallpaper)
+        }
+        .Pause => {
+            if !w.config.user_paused {
+                w.config.user_paused = true
+                w.last_tick_ns = 0u64
+                write_config(w)
+                w.status_now = true
+            }
+        }
+        .Resume => {
+            if w.config.user_paused {
+                w.config.user_paused = false
+                w.last_tick_ns = 0u64
+                write_config(w)
+                w.status_now = true
+            }
+        }
+        .Next => {
+            let nid = w.library.next_id(w.current)
+            apply_wallpaper(mut w, nid)
+        }
+        .Reload => {
+            reload_settings(mut w)
+        }
+        .Quit => {
+            w.running = false
+        }
+    }
+}
+
+/// Consume `control.txt` when present: read it, delete it, then run the first valid command.
+priv fn poll_control(mut w: Worker) needs { HostSarab, std.sys.Fs } {
+    if !path_exists(w.control_path) {
+        return
+    }
+    let text = read_text_or(w.control_path, "")
+    match try std.sys.Fs.remove(w.control_path) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    if sarab.parse_control(text) is .Some(cmd) {
+        handle_command(mut w, cmd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+
+priv fn run_worker(mut w: Worker) needs { HostSarab, std.sys.Host } {
+    reload_settings(mut w)
+    let t0 = render_tick(mut w)
+    w.next_frame_ns = t0 + frame_interval_ns(w.config.fps)
+    refresh_tray(w)
+    w.tray_flags = pause_mask(w)
+    w.tray_user = w.config.user_paused
+    save_status(mut w, true)
+
+    while w.running {
+        let now = mono_ns()
+        let paused_now = pause_mask(w) != 0u32
+        let interval_ns = frame_interval_ns(w.config.fps)
+        let timeout_ms: u32 = 0u32
+        if paused_now || w.picture_active {
+            timeout_ms = PAUSED_POLL_MS
+        } else if w.next_frame_ns > now {
+            let wait_ns = w.next_frame_ns - now
+            let ms = (wait_ns + 999_999u64) / 1_000_000u64
+            timeout_ms = if ms > 250u64 { 250u32 } else { ms.to_u32() }
+        } else {
+            timeout_ms = 0u32
+        }
+
+        let ev = HostSarab.poll(w.host, timeout_ms)
+        let need_present = false
+
+        if (ev & EV_QUIT) != 0u32 {
+            w.running = false
+        }
+        if (ev & EV_TOGGLE_PAUSE) != 0u32 {
+            w.config.user_paused = !w.config.user_paused
+            w.last_tick_ns = 0u64
+            write_config(w)
+            w.status_now = true
+        }
+        if (ev & EV_NEXT) != 0u32 {
+            let nid = w.library.next_id(w.current)
+            apply_wallpaper(mut w, nid)
+        }
+        if (ev & (EV_REEMBED | EV_REPAINT | EV_MONITORS)) != 0u32 {
+            need_present = true
+        }
+        if ev != 0u32 {
+            w.status_now = true
+        }
+
+        let t1 = mono_ns()
+        if t1 - w.last_control_ns >= CONTROL_POLL_NS || ev != 0u32 {
+            w.last_control_ns = t1
+            poll_control(mut w)
+        }
+        if (ev & (EV_MONITORS | EV_REEMBED)) != 0u32 || t1 - w.last_gen_ns >= GEN_CHECK_NS {
+            w.last_gen_ns = t1
+            let gen = HostSarab.monitor_generation(w.host)
+            if gen != w.mon_gen {
+                build_targets(mut w)
+                load_wallpaper_content(mut w)
+            }
+        }
+        if w.running && t1 - w.last_scan_ns >= SCAN_PERIOD_NS {
+            w.last_scan_ns = t1
+            if scan_pictures(mut w) {
+                let keep = w.library.current_or_default(w.current)
+                if keep != w.current {
+                    w.current = keep
+                    save_selection(w)
+                    load_wallpaper_content(mut w)
+                    w.status_now = true
+                }
+            }
+        }
+
+        let flags = pause_mask(w)
+        if flags != w.tray_flags || w.config.user_paused != w.tray_user {
+            refresh_tray(w)
+            w.tray_flags = flags
+            w.tray_user = w.config.user_paused
+            w.status_now = true
+        }
+        let paused = flags != 0u32
+        if paused && !w.was_paused {
+            w.last_tick_ns = 0u64
+        }
+        w.was_paused = paused
+
+        if w.running && w.dirty {
+            let t = render_tick(mut w)
+            w.next_frame_ns = t + interval_ns
+            need_present = false
+        } else if w.running && need_present {
+            present_all(w)
+        }
+        if w.running && !w.dirty && !need_present {
+            let t2 = mono_ns()
+            if !paused && !w.picture_active && t2 >= w.next_frame_ns {
+                let t = render_tick(mut w)
+                let cand = w.next_frame_ns + interval_ns
+                // Stay on the fixed frame grid while frames keep up; when a frame
+                // overruns, render back-to-back instead of skipping a whole interval.
+                w.next_frame_ns = if t > cand { t } else { cand }
+            }
+        }
+
+        let t3 = mono_ns()
+        if w.status_now || t3 - w.last_status_ns >= STATUS_PERIOD_NS {
+            save_status(mut w, true)
+        }
+    }
+    save_status(mut w, false)
+}
+
+// ---------------------------------------------------------------------------
+// CLI helpers: --render, --probe, --version, --help
+// ---------------------------------------------------------------------------
+
+priv fn render_png(key: view str, w: u32, h: u32, t_ms: u64) -> Vec<u8> {
+    let pixels = sarab.alloc_frame(w, h)
+    let scratch = sarab.alloc_scratch(w, h)
+    if !sarab.render_scene_vec(key, mut pixels, w, h, t_ms, mut scratch) {
+        return Vec.new()
+    }
+    let rgba = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    let rgba_view = rgba.view_of_mut()
+    let _ok = sarab.bgra_to_rgba(pixels.view_of(), mut rgba_view)
+    let img = image.Image { w: w, h: h, pixels: rgba }
+    match try image.png_encode(img) {
+        .Ok(encoded) => encoded,
+        .Err(_err) => Vec.new(),
+    }
+}
+
+priv fn write_render(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 6u64 {
+        std.sys.Stdio.eprintln("usage: sarab --render <scene> <w> <h> <ms> <out.png>")
+        return 2u8
+    }
+    let w64 = std.num.parse_u64(args[2]) ?? 0u64
+    let h64 = std.num.parse_u64(args[3]) ?? 0u64
+    let t_ms = std.num.parse_u64(args[4]) ?? 0u64
+    if w64 == 0u64 || h64 == 0u64 || w64 > 16384u64 || h64 > 16384u64 || w64 * h64 > 40_000_000u64 {
+        std.sys.Stdio.eprintln("sarab: invalid render size")
+        return 2u8
+    }
+    let png = render_png(args[1], w64.to_u32(), h64.to_u32(), t_ms)
+    if png.len() == 0u64 {
+        std.sys.Stdio.eprintln("sarab: render failed")
+        return 1u8
+    }
+    match try std.sys.Fs.write(args[5], png) {
+        .Ok(_) => 0u8,
+        .Err(_) => 1u8,
+    }
+}
+
+priv fn write_probe() -> u8 needs { HostSarab, std.sys.Stdio } {
+    let host = HostSarab.create()
+    if host == 0u64 {
+        std.sys.Stdio.write_out("sarab: another worker is already running\n") ?? ()
+        return 0u8
+    }
+    let buf = Vec.filled(512u64, 0u8)
+    let view = buf.view_of_mut()
+    let n = HostSarab.probe_info(host, mut view)
+    if n > 0i32 {
+        let text = buf.slice(0u64, n.to_u64())
+        match try std.text.from_utf8_slice(text.view_of()) {
+            .Ok(s) => {
+                std.sys.Stdio.write_out("${s}\n") ?? ()
+            }
+            .Err(_) => {}
+        }
+    }
+    let count = HostSarab.monitor_count(host)
+    let rect = Vec.filled(4u64, 0i32)
+    for i in 0..count {
+        let rect_view = rect.view_of_mut()
+        let ok = HostSarab.monitor_rect(host, i, mut rect_view)
+        if ok == 1i32 {
+            std.sys.Stdio.write_out("monitor $i: x=${rect[0]} y=${rect[1]} w=${rect[2]} h=${rect[3]} primary=${HostSarab.monitor_primary(host, i)}\n") ?? ()
+        }
+    }
+    HostSarab.destroy(host)
+    0u8
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let text = "Sarab wallpaper worker ${sarab.VERSION}\n\nusage:\n  sarab                       run the wallpaper worker (single instance)\n  sarab --render <scene> <w> <h> <ms> <out.png>   render a scene frame to PNG\n  sarab --probe               print desktop embed diagnostics and exit\n  sarab --version             print the version\n  sarab --help                show this help\n"
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { HostSarab } {
+        run_main()
+    }
+}
+
+priv fn run_main() -> u8 needs { HostSarab, std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() > 0u64 {
+        if args[0] == "--render" {
+            return write_render(args)
+        }
+        if args[0] == "--probe" {
+            return write_probe()
+        }
+        if args[0] == "--version" {
+            std.sys.Stdio.write_out("Sarab ${sarab.VERSION}\n") ?? ()
+            return 0u8
+        }
+        if args[0] == "--help" || args[0] == "-h" {
+            print_help()
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("sarab: unknown argument ${args[0]} (try --help)")
+        return 2u8
+    }
+
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let profile = std.sys.Env.var("USERPROFILE") ?? ""
+    if local.len() == 0u64 || profile.len() == 0u64 {
+        std.sys.Stdio.eprintln("sarab: LOCALAPPDATA and USERPROFILE must be set")
+        return 1u8
+    }
+    let data = sarab.data_dir(local)
+    let pictures = sarab.pictures_dir(profile)
+    std.sys.Fs.make_dir_all(data) ?? ()
+    std.sys.Fs.make_dir_all(pictures) ?? ()
+
+    let host = HostSarab.create()
+    if host == 0u64 {
+        return 0u8
+    }
+    let now = mono_ns()
+    let w = Worker {
+        host: host,
+        pictures_dir: pictures,
+        config_path: sarab.data_file(data, sarab.CONFIG_FILE),
+        selection_path: sarab.data_file(data, sarab.SELECTION_FILE),
+        status_path: sarab.data_file(data, sarab.STATUS_FILE),
+        control_path: sarab.data_file(data, sarab.CONTROL_FILE),
+        data_dir: data,
+        config: sarab.Config.default(),
+        library: sarab.Library.new(),
+        current: sarab.default_wallpaper(),
+        scene_key: "aurora",
+        title: "Aurora Veil",
+        targets: Vec.new(),
+        mon_gen: 0u32,
+        picture_active: false,
+        dirty: false,
+        status_now: true,
+        clock_ns: 0u64,
+        last_tick_ns: 0u64,
+        next_frame_ns: 0u64,
+        frames: 0u64,
+        frame_us_avg: 0u64,
+        started_ns: now,
+        last_status_ns: 0u64,
+        last_control_ns: 0u64,
+        last_scan_ns: 0u64,
+        last_gen_ns: 0u64,
+        pid: HostSarab.pid(host).to_u64(),
+        running: true,
+        was_paused: false,
+        tray_flags: 0u32,
+        tray_user: false,
+    }
+    run_worker(mut w)
+    HostSarab.destroy(host)
+    0u8
+}

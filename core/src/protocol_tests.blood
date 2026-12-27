@@ -1,0 +1,100 @@
+/// Unit tests for control commands, pause flags and the status heartbeat.
+namespace sarab
+
+test "protocol: commands encode to one trimmed line" {
+    assert encode_command(.Pause) == "pause\n"
+    assert encode_command(.Resume) == "resume\n"
+    assert encode_command(.Next) == "next\n"
+    assert encode_command(.Reload) == "reload\n"
+    assert encode_command(.Quit) == "quit\n"
+    assert encode_command(.Set { wallpaper: "scene:dunes" }) == "set scene:dunes\n"
+}
+
+test "protocol: parse_control handles whitespace, trailing lines and junk" {
+    assert parse_control("pause\n") == .Some(.Pause)
+    assert parse_control("pause   \n") == .Some(.Pause)
+    assert parse_control("  resume  \r\nnext\nquit") == .Some(.Resume)
+    assert parse_control("\n\n  next") == .Some(.Next)
+    assert parse_control("reload") == .Some(.Reload)
+    assert parse_control("quit\nextra") == .Some(.Quit)
+    assert parse_control("set scene:nebula\n") == .Some(.Set { wallpaper: "scene:nebula" })
+    assert parse_control("  set   picture:photo.png  ") == .Some(.Set { wallpaper: "picture:photo.png" })
+    let bad = ["", "   \n", "bogus", "set", "set   ", "set notawallpaper", "set scene:unknown", "set picture:../x.png", "pause now"]
+    for text in bad {
+        let parsed = parse_control(text)
+        assert parsed is .None
+    }
+    let long: str = "set picture:"
+    for _ in 0..300 {
+        long.push("a")
+    }
+    long.push(".png")
+    assert parse_control(long) is .None
+}
+
+test "protocol: every command survives an encode/parse round-trip" {
+    let cmds: [Command; 6] = [.Set { wallpaper: "picture:one.png" }, .Pause, .Resume, .Next, .Reload, .Quit]
+    for cmd in cmds {
+        let enc = encode_command(cmd)
+        let back = parse_control(enc)
+        if back is .Some(parsed) {
+            assert encode_command(parsed) == enc
+        } else {
+            assert false
+        }
+    }
+}
+
+test "protocol: pause flags pick a priority reason and label" {
+    assert (PAUSE_USER & PAUSE_USER) != 0u32
+    assert (PAUSE_FULLSCREEN | PAUSE_BATTERY | PAUSE_LOCKED) & PAUSE_USER == 0u32
+    assert pause_reason(0u32) == "none"
+    assert pause_reason(PAUSE_USER) == "user"
+    assert pause_reason(PAUSE_FULLSCREEN) == "fullscreen"
+    assert pause_reason(PAUSE_BATTERY) == "battery"
+    assert pause_reason(PAUSE_LOCKED) == "locked"
+    assert pause_reason(PAUSE_FULLSCREEN | PAUSE_LOCKED) == "locked"
+    assert pause_reason(PAUSE_USER | PAUSE_LOCKED) == "user"
+    assert pause_reason(PAUSE_BATTERY | PAUSE_FULLSCREEN) == "fullscreen"
+    assert pause_label(0u32) == "Playing"
+    assert pause_label(PAUSE_USER) != pause_label(PAUSE_LOCKED)
+    assert pause_label(PAUSE_BATTERY).len() > 0u64
+}
+
+test "protocol: status encodes, decodes and checks freshness" {
+    let s = Status.empty()
+    assert s.schema == 1u64 && s.running && s.frames == 0u64 && s.embed == "pending"
+    let text = encode_status(s)
+    if decode_status(text) is .Some(back) {
+        assert back.schema == s.schema
+        assert back.running == s.running
+        assert back.wallpaper == s.wallpaper
+        assert back.embed == s.embed
+        assert back.fps == s.fps
+    } else {
+        assert false
+    }
+    let live = Status { pid: 4242u64, running: true, wallpaper: "scene:dunes", title: "Dune \"Twilight\"", user_paused: true, pause_flags: 3u32, pause_reason: "user", fps: 30u32, frame_us: 4200u64, frames: 900u64, monitors: 2u32, render_width: 1280u32, render_height: 720u32, embed: "ok", memory_bytes: 12345678u64, uptime_s: 90u64, updated_unix: 1_700_000_000u64 }
+    if decode_status(encode_status(live)) is .Some(back) {
+        assert back.pid == 4242u64 && back.title == "Dune \"Twilight\"" && back.user_paused && back.monitors == 2u32
+        assert back.memory_bytes == 12345678u64 && back.updated_unix == 1_700_000_000u64
+        assert status_is_fresh(back, 1_700_000_005u64, 10u64)
+        assert status_is_fresh(back, 1_700_000_010u64, 10u64)
+        assert !status_is_fresh(back, 1_700_000_011u64, 10u64)
+        assert status_is_fresh(back, 1_699_999_000u64, 10u64)
+    } else {
+        assert false
+    }
+    if decode_status("{}") is .Some(blank) {
+        assert blank.pid == 0u64 && blank.wallpaper == "" && blank.embed == "pending"
+        assert !status_is_fresh(blank, 1_700_000_000u64, 10u64)
+    } else {
+        assert false
+    }
+    assert decode_status("garbage") is .None
+    assert decode_status("{\"pid\": \"nope\"}") is .None
+    let dead = Status { pid: 0u64 }
+    assert !status_is_fresh(dead, 1_700_000_000u64, 10u64)
+    let stopped = Status { pid: 7u64, running: false, updated_unix: 1_700_000_000u64 }
+    assert !status_is_fresh(stopped, 1_700_000_000u64, 10u64)
+}

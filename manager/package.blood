@@ -1,0 +1,13 @@
+/// Sarab manager: native Blood UI to browse, preview and apply wallpapers, and control the worker.
+Package {
+    name: "sarab.manager"
+    version: "0.1.0"
+    entry: "sarab.manager.main"
+    src: "src"
+    deps: [
+        Dep { name: "sarab" }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

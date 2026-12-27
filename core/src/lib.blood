@@ -1,0 +1,6 @@
+namespace sarab
+
+/// Product identity shared by the worker, the manager and generated documents.
+pub const APP_NAME: str = "Sarab"
+pub const VERSION: str = "0.1.0"
+pub const SCHEMA_VERSION: u64 = 1u64

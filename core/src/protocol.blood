@@ -1,0 +1,195 @@
+namespace sarab
+
+/// Bit flags reported by the host describing why rendering is paused.
+pub const PAUSE_USER: u32 = 1u32
+pub const PAUSE_FULLSCREEN: u32 = 2u32
+pub const PAUSE_BATTERY: u32 = 4u32
+pub const PAUSE_LOCKED: u32 = 8u32
+
+/// One manager-to-worker instruction, written as a line to `control.txt`.
+@derive(Eq, Show)
+pub enum Command {
+    Set { wallpaper: str }
+    Pause
+    Resume
+    Next
+    Reload
+    Quit
+}
+
+pub fn encode_command(cmd: Command) -> str {
+    match cmd {
+        .Set { wallpaper } => "set ${wallpaper}\n"
+        .Pause => "pause\n"
+        .Resume => "resume\n"
+        .Next => "next\n"
+        .Reload => "reload\n"
+        .Quit => "quit\n"
+    }
+}
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+}
+
+/// Parse the first non-empty line of a control file. Unknown or malformed commands yield `None`.
+pub fn parse_control(text: str) -> Option<Command> {
+    let n = text.len()
+    let start: u64 = 0u64
+    while start < n && is_space_byte(text.byte(start)) {
+        start += 1u64
+    }
+    if start >= n {
+        return .None
+    }
+    let end: u64 = start
+    while end < n && text.byte(end) != 10u8 && text.byte(end) != 13u8 {
+        end += 1u64
+    }
+    let line = text[start..end]
+    let gap: i64 = -1i64
+    for i in 0..line.len() {
+        if is_space_byte(line.byte(i)) {
+            gap = i.to_i64()
+            break
+        }
+    }
+    let verb: view str = if gap < 0i64 {
+        line
+    } else {
+        line[0..gap.to_u64()]
+    }
+    let bare = gap < 0i64 || line[gap.to_u64()..].trim().len() == 0u64
+    if verb == "set" {
+        if gap < 0i64 {
+            return .None
+        }
+        let rest: str = line[gap.to_u64()..].trim()
+        if rest.len() == 0u64 || rest.len() > 256u64 {
+            return .None
+        }
+        if parse_wallpaper_id(rest) is .None {
+            return .None
+        }
+        return .Some(.Set { wallpaper: rest })
+    }
+    if !bare {
+        return .None
+    }
+    if verb == "pause" {
+        return .Some(.Pause)
+    }
+    if verb == "resume" {
+        return .Some(.Resume)
+    }
+    if verb == "next" {
+        return .Some(.Next)
+    }
+    if verb == "reload" {
+        return .Some(.Reload)
+    }
+    if verb == "quit" {
+        return .Some(.Quit)
+    }
+    .None
+}
+
+/// Worker heartbeat written to `status.json`.
+@derive(std.Json)
+pub struct Status {
+    pub schema: u64 = 1u64
+    pub pid: u64 = 0u64
+    pub running: bool = true
+    pub wallpaper: str = ""
+    pub title: str = ""
+    pub user_paused: bool = false
+    pub pause_flags: u32 = 0u32
+    pub pause_reason: str = "none"
+    pub fps: u32 = 30u32
+    pub frame_us: u64 = 0u64
+    pub frames: u64 = 0u64
+    pub monitors: u32 = 1u32
+    pub render_width: u32 = 0u32
+    pub render_height: u32 = 0u32
+    pub embed: str = "pending"
+    pub memory_bytes: u64 = 0u64
+    pub private_bytes: u64 = 0u64
+    pub uptime_s: u64 = 0u64
+    pub updated_unix: u64 = 0u64
+}
+
+pub fn Status.empty() -> Status {
+    Status {
+        schema: 1u64,
+        pid: 0u64,
+        running: true,
+        wallpaper: "",
+        title: "",
+        user_paused: false,
+        pause_flags: 0u32,
+        pause_reason: "none",
+        fps: 30u32,
+        frame_us: 0u64,
+        frames: 0u64,
+        monitors: 1u32,
+        render_width: 0u32,
+        render_height: 0u32,
+        embed: "pending",
+        memory_bytes: 0u64,
+        private_bytes: 0u64,
+        uptime_s: 0u64,
+        updated_unix: 0u64,
+    }
+}
+
+pub fn encode_status(s: Status) -> str {
+    std.json.encode(s)
+}
+
+pub fn decode_status(text: str) -> Option<Status> {
+    let parsed = try { std.json.decode<Status>(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(parsed)
+}
+
+/// Primary pause reason key for a pause-flag mask (user first, then lock, fullscreen, battery).
+pub fn pause_reason(flags: u32) -> str {
+    if (flags & PAUSE_USER) != 0u32 {
+        "user"
+    } else if (flags & PAUSE_LOCKED) != 0u32 {
+        "locked"
+    } else if (flags & PAUSE_FULLSCREEN) != 0u32 {
+        "fullscreen"
+    } else if (flags & PAUSE_BATTERY) != 0u32 {
+        "battery"
+    } else {
+        "none"
+    }
+}
+
+/// Human sentence for the current pause state.
+pub fn pause_label(flags: u32) -> str {
+    if flags == 0u32 {
+        return "Playing"
+    }
+    if (flags & PAUSE_USER) != 0u32 {
+        return "Paused by you"
+    }
+    if (flags & PAUSE_LOCKED) != 0u32 {
+        return "Paused while the session is locked"
+    }
+    if (flags & PAUSE_FULLSCREEN) != 0u32 {
+        return "Paused for a fullscreen app"
+    }
+    "Paused on battery saver"
+}
+
+/// True when a status heartbeat is recent enough to treat the worker as alive.
+pub fn status_is_fresh(s: Status, now_unix: u64, max_age_s: u64) -> bool {
+    if !s.running || s.pid == 0u64 {
+        return false
+    }
+    if now_unix < s.updated_unix {
+        return true
+    }
+    now_unix - s.updated_unix <= max_age_s
+}

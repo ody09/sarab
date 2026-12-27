@@ -1,0 +1,213 @@
+/// Unit tests for the procedural scene renderer contract and per-scene properties.
+namespace sarab
+
+const TEST_KEYS: [str; 3] = ["aurora", "dunes", "nebula"]
+
+priv fn count_distinct(pixels: [u32], limit: u64) -> u64 {
+    let seen: Set<u32> = Set.new()
+    for i in 0..pixels.len() {
+        if seen.len() >= limit {
+            return seen.len()
+        }
+        let _fresh = seen.insert(pixels[i])
+    }
+    seen.len()
+}
+
+priv fn count_differences(a: [u32], b: [u32]) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let diff = 0u64
+    for i in 0..n {
+        if a[i] != b[i] {
+            diff += 1u64
+        }
+    }
+    diff
+}
+
+priv fn mean_luma(pixels: [u32]) -> u64 {
+    let sum = 0u64
+    for c in pixels {
+        let r = red(c).to_u64()
+        let g = green(c).to_u64()
+        let b = blue(c).to_u64()
+        sum += (r * 3u64 + g * 6u64 + b) / 10u64
+    }
+    sum / pixels.len()
+}
+
+priv fn render_into(key: view str, w: u32, h: u32, t_ms: u64) -> Vec<u32> {
+    let out = alloc_frame(w, h)
+    let scratch = alloc_scratch(w, h)
+    let ok = render_scene_vec(key, mut out, w, h, t_ms, mut scratch)
+    assert ok
+    out
+}
+
+test "scene: built-in catalog has three unique scenes" {
+    assert scene_count() == 3u64
+    let keys: Set<str> = Set.new()
+    let titles: Set<str> = Set.new()
+    for i in 0..scene_count() {
+        let info = match scene_info_at(i) {
+            .Some(v) => v,
+            .None => { assert false; SceneInfo { key: "", title: "", subtitle: "" } },
+        }
+        assert info.key.len() > 0u64 && info.title.len() > 0u64 && info.subtitle.len() > 0u64
+        assert keys.insert(info.key.clone())
+        assert titles.insert(info.title.clone())
+        assert scene_index(info.key) == .Some(i)
+        assert scene_info(info.key) == .Some(info)
+    }
+    assert keys.len() == 3u64 && titles.len() == 3u64
+    assert scene_info_at(3u64) is .None
+    assert scene_info_at(99u64) is .None
+    assert scene_index("unknown") is .None
+    assert scene_info("") is .None
+    assert scene_info_at(0u64).unwrap_or(SceneInfo { key: "", title: "", subtitle: "" }).key == "aurora"
+}
+
+test "scene: render_scene rejects unknown keys, empty sizes and short buffers" {
+    let w = 64u32
+    let h = 48u32
+    let out = alloc_frame(w, h)
+    let scratch = alloc_scratch(w, h)
+    assert render_scene_vec("aurora", mut out, w, h, 0u64, mut scratch)
+    assert !render_scene_vec("no-such-scene", mut out, w, h, 0u64, mut scratch)
+    assert !render_scene_vec("", mut out, w, h, 0u64, mut scratch)
+    assert !render_scene_vec("aurora", mut out, 0u32, h, 0u64, mut scratch)
+    assert !render_scene_vec("aurora", mut out, w, 0u32, 0u64, mut scratch)
+    let small_out = Vec.filled(w.to_u64() * h.to_u64() - 1u64, 0u32)
+    assert !render_scene_vec("dunes", mut small_out, w, h, 0u64, mut scratch)
+    let small_scratch = Vec.filled(scene_scratch_len(w, h) - 1u64, 0i32)
+    assert !render_scene_vec("nebula", mut out, w, h, 0u64, mut small_scratch)
+    assert scene_scratch_len(w, h) == 12u64 * 64u64 + 4u64 * 48u64 + 64u64
+    assert alloc_scratch(w, h).len() == scene_scratch_len(w, h)
+    assert alloc_frame(w, h).len() == w.to_u64() * h.to_u64()
+}
+
+test "scene: every scene is deterministic, opaque, colorful and animated" {
+    let w = 160u32
+    let h = 90u32
+    for key in TEST_KEYS {
+        let a = render_into(key, w, h, 1234u64)
+        let b = render_into(key, w, h, 1234u64)
+        let c = render_into(key, w, h, 5234u64)
+        assert a.len() == w.to_u64() * h.to_u64()
+        assert count_differences(a, b) == 0u64
+        assert count_differences(a, c) > 500u64
+        assert count_distinct(a, 64u64) >= 48u64
+        let luma = mean_luma(a)
+        assert luma > 12u64 && luma < 230u64
+        let opaque = true
+        for p in a {
+            if (p >> 24u32) != 0u32 {
+                opaque = false
+            }
+        }
+        assert opaque
+    }
+}
+
+test "scene: unusual frame sizes still render valid pixels" {
+    let sizes: [(u32, u32); 5] = [(1u32, 1u32), (8u32, 8u32), (64u32, 64u32), (320u32, 1u32), (1u32, 200u32)]
+    for (w, h) in sizes {
+        for key in TEST_KEYS {
+            let a = render_into(key, w, h, 777u64)
+            assert a.len() == w.to_u64() * h.to_u64()
+            assert count_distinct(a, 4u64) >= 1u64
+        }
+    }
+}
+
+test "scene: time wraps cleanly over long uptimes" {
+    let w = 96u32
+    let h = 54u32
+    for key in TEST_KEYS {
+        let base = render_into(key, w, h, 0u64)
+        let late = render_into(key, w, h, 360_000_000u64)
+        assert count_differences(base, late) > 0u64
+        let again = render_into(key, w, h, 0u64)
+        assert count_differences(base, again) == 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_steady_state_zero_alloc(mut out: Vec<u32>, mut scratch: Vec<i32>) -> u64 {
+    let w = 128u32
+    let h = 72u32
+    let _warm = render_scene_vec("aurora", mut out, w, h, 1000u64, mut scratch)
+    let _warm = render_scene_vec("dunes", mut out, w, h, 1000u64, mut scratch)
+    let _warm = render_scene_vec("nebula", mut out, w, h, 1000u64, mut scratch)
+    let before = std.perf.heap_allocs()
+    for i in 0..4u64 {
+        let t = 2000u64 + i * 1500u64
+        assert render_scene_vec("aurora", mut out, w, h, t, mut scratch)
+        assert render_scene_vec("dunes", mut out, w, h, t, mut scratch)
+        assert render_scene_vec("nebula", mut out, w, h, t, mut scratch)
+    }
+    std.perf.heap_allocs() - before
+}
+
+test "scene: steady-state frames do not allocate on the heap" {
+    let w = 128u32
+    let h = 72u32
+    let out = alloc_frame(w, h)
+    let scratch = alloc_scratch(w, h)
+    let allocs = render_steady_state_zero_alloc(mut out, mut scratch)
+    assert allocs == 0u64
+}
+
+test "scene: aurora sky, curtains and ridges each contribute" {
+    let w = 160u32
+    let h = 90u32
+    let a = render_into("aurora", w, h, 3000u64)
+    let top = mean_luma(a.view_of()[0..w.to_u64() * 8u64])
+    let bottom = mean_luma(a.view_of()[w.to_u64() * 82u64..w.to_u64() * 90u64])
+    assert bottom < top
+    assert bottom < 20u64
+    let lightish = 0u64
+    for p in a {
+        if green(p) > 110u32 && green(p) > red(p) + 20u32 {
+            lightish += 1u64
+        }
+    }
+    assert lightish > 200u64
+}
+
+test "scene: dunes show a warm sun and layered depth" {
+    let w = 192u32
+    let h = 108u32
+    let d = render_into("dunes", w, h, 4000u64)
+    let sun_idx = (h * 585u32 / 1000u32).to_u64() * w.to_u64() + (w / 2u32).to_u64()
+    let center = d[sun_idx]
+    assert red(center) > 230u32 && green(center) > 200u32
+    let top = mean_luma(d.view_of()[0..w.to_u64() * 6u64])
+    let bottom = mean_luma(d.view_of()[w.to_u64() * 102u64..w.to_u64() * 108u64])
+    assert top < 60u64 && bottom > top + 30u64
+    assert count_distinct(d, 512u64) > 150u64
+}
+
+test "scene: nebula spans dark space to bright filaments" {
+    let w = 160u32
+    let h = 90u32
+    let n = render_into("nebula", w, h, 5000u64)
+    let dark = 0u64
+    let bright = 0u64
+    let blueish = 0u64
+    for p in n {
+        let l = (red(p) + green(p) + blue(p)).to_u64() / 3u64
+        if l < 30u64 {
+            dark += 1u64
+        }
+        if l > 110u64 {
+            bright += 1u64
+        }
+        if blue(p) > red(p) + 25u32 {
+            blueish += 1u64
+        }
+    }
+    assert dark > 300u64
+    assert bright > 150u64
+    assert blueish > 400u64
+}
