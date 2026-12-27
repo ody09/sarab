@@ -44,7 +44,7 @@
 
 ## التحميل والتشغيل السريع
 
-1. حمّل ملف **`Sarab-v0.3.1-win64.zip`** من صفحة [**أحدث إصدار (Latest Release)**](https://github.com/ody09/sarab/releases/latest).
+1. حمّل ملف **`Sarab-v0.3.2-win64.zip`** من صفحة [**أحدث إصدار (Latest Release)**](https://github.com/ody09/sarab/releases/latest).
 2. فك الضغط في أي مجلد.
 3. شغّل **`sarab-manager.exe`** لاختيار الخلفية أو لصق رابط يوتيوب ثم اضغط **Start worker**.
 4. لإضافة صورك أو فيديوهاتك المحلية، ضعها داخل **`%USERPROFILE%\Pictures\Sarab`** أو **`%USERPROFILE%\Videos\Sarab`** واضغط **Refresh**.

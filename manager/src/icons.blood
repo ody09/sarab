@@ -1,0 +1,270 @@
+/// Vector UI icons rendered via `ui.View.canvas_static_styled` / `ui.View.canvas` (zero per-frame allocations).
+namespace sarab.manager
+
+@derive(Copy, Eq)
+pub enum IconKind {
+    Brand
+    Search
+    Close
+    Download
+    Next
+    Play
+    Pause
+    Stop
+    Power
+    YouTube
+    Signal
+    Spinner
+    Grid
+    Sparkles
+    Image
+    Film
+    Offline
+    Check
+    Folder
+    Refresh
+    Trash
+    Sliders
+    Gauge
+    Monitor
+    Battery
+    Activity
+}
+
+priv fn round_stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle {
+        width,
+        ink,
+        caps: ui.CAP_ROUND,
+    }
+}
+
+priv fn draw_rect_stroke(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle) {
+    let a = ui.canvas.Pt.new(x0, y0)
+    let b = ui.canvas.Pt.new(x1, y0)
+    let d = ui.canvas.Pt.new(x1, y1)
+    let e = ui.canvas.Pt.new(x0, y1)
+    c.line(a, b, st)
+    c.line(b, d, st)
+    c.line(d, e, st)
+    c.line(e, a, st)
+}
+
+priv fn draw_play_tri(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, ym: f32, y1: f32, ink: ui.Color) {
+    c.tri_solid(
+        ui.canvas.Pt.new(x0, y0),
+        ui.canvas.Pt.new(x1, ym),
+        ui.canvas.Pt.new(x0, y1),
+        ink,
+        0u32,
+    )
+}
+
+priv fn paint_vector_icon(mut c: ui.canvas.Ctx, kind: IconKind, s: f32, ink: ui.Color, overlay: bool) {
+    if overlay {
+        c.set_overlay(true)
+    }
+    let u = s / 16.0
+    let w = if s >= 20.0 { 1.8 } else { 1.45 }
+    let st = round_stroke(ink, w)
+    let thin = round_stroke(ink, w * 0.85)
+
+    match kind {
+        .Brand => {
+            // Sarab mirage emblem: rounded obsidian frame with amber sun, cyan wave & indigo ridge.
+            let teal = ui.Color.from_rgb(0x2dd4bfu32, 1.0)
+            let sky = ui.Color.from_rgb(0x38bdf8u32, 1.0)
+            let gold = ui.Color.from_rgb(0xfbbf24u32, 1.0)
+            let b_st = round_stroke(teal.with_alpha(0.75), 1.4)
+            draw_rect_stroke(mut c, 1.5 * u, 1.5 * u, 14.5 * u, 14.5 * u, b_st)
+            c.arc(ui.canvas.Pt.new(8.0 * u, 6.4 * u), 2.3 * u, 0.0, 6.283185, round_stroke(gold, 2.0 * u * 0.75))
+            c.quad_bezier(
+                ui.canvas.Pt.new(2.2 * u, 10.6 * u),
+                ui.canvas.Pt.new(7.2 * u, 7.0 * u),
+                ui.canvas.Pt.new(13.8 * u, 10.2 * u),
+                round_stroke(teal, 1.9),
+            )
+            c.quad_bezier(
+                ui.canvas.Pt.new(2.4 * u, 12.6 * u),
+                ui.canvas.Pt.new(9.2 * u, 10.2 * u),
+                ui.canvas.Pt.new(13.8 * u, 12.2 * u),
+                round_stroke(sky.with_alpha(0.85), 1.5),
+            )
+        }
+        .Search => {
+            c.arc(ui.canvas.Pt.new(6.8 * u, 6.8 * u), 4.2 * u, 0.0, 6.283185, st)
+            c.line(ui.canvas.Pt.new(10.0 * u, 10.0 * u), ui.canvas.Pt.new(13.6 * u, 13.6 * u), st)
+        }
+        .Close => {
+            c.line(ui.canvas.Pt.new(4.2 * u, 4.2 * u), ui.canvas.Pt.new(11.8 * u, 11.8 * u), st)
+            c.line(ui.canvas.Pt.new(11.8 * u, 4.2 * u), ui.canvas.Pt.new(4.2 * u, 11.8 * u), st)
+        }
+        .Download => {
+            c.line(ui.canvas.Pt.new(8.0 * u, 2.4 * u), ui.canvas.Pt.new(8.0 * u, 10.0 * u), st)
+            c.line(ui.canvas.Pt.new(5.0 * u, 7.2 * u), ui.canvas.Pt.new(8.0 * u, 10.2 * u), st)
+            c.line(ui.canvas.Pt.new(11.0 * u, 7.2 * u), ui.canvas.Pt.new(8.0 * u, 10.2 * u), st)
+            c.line(ui.canvas.Pt.new(2.8 * u, 11.2 * u), ui.canvas.Pt.new(2.8 * u, 13.2 * u), st)
+            c.line(ui.canvas.Pt.new(2.8 * u, 13.2 * u), ui.canvas.Pt.new(13.2 * u, 13.2 * u), st)
+            c.line(ui.canvas.Pt.new(13.2 * u, 13.2 * u), ui.canvas.Pt.new(13.2 * u, 11.2 * u), st)
+        }
+        .Next => {
+            draw_play_tri(mut c, 3.0 * u, 3.4 * u, 10.0 * u, 8.0 * u, 12.6 * u, ink)
+            c.line(ui.canvas.Pt.new(12.2 * u, 3.6 * u), ui.canvas.Pt.new(12.2 * u, 12.4 * u), round_stroke(ink, w * 1.15))
+        }
+        .Play => {
+            draw_play_tri(mut c, 4.2 * u, 3.0 * u, 12.8 * u, 8.0 * u, 13.0 * u, ink)
+        }
+        .Pause => {
+            c.line(ui.canvas.Pt.new(5.6 * u, 3.5 * u), ui.canvas.Pt.new(5.6 * u, 12.5 * u), round_stroke(ink, w * 1.35))
+            c.line(ui.canvas.Pt.new(10.4 * u, 3.5 * u), ui.canvas.Pt.new(10.4 * u, 12.5 * u), round_stroke(ink, w * 1.35))
+        }
+        .Stop => {
+            let a = ui.canvas.Pt.new(4.2 * u, 4.2 * u)
+            let b = ui.canvas.Pt.new(11.8 * u, 4.2 * u)
+            let d = ui.canvas.Pt.new(11.8 * u, 11.8 * u)
+            let e = ui.canvas.Pt.new(4.2 * u, 11.8 * u)
+            c.tri_solid(a, b, d, ink, 0u32)
+            c.tri_solid(a, d, e, ink, 0u32)
+        }
+        .Power => {
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.6 * u), 4.6 * u, -0.75, 3.89, st)
+            c.line(ui.canvas.Pt.new(8.0 * u, 2.4 * u), ui.canvas.Pt.new(8.0 * u, 7.2 * u), st)
+        }
+        .YouTube => {
+            draw_rect_stroke(mut c, 2.0 * u, 3.4 * u, 14.0 * u, 12.6 * u, st)
+            draw_play_tri(mut c, 6.4 * u, 5.4 * u, 10.8 * u, 8.0 * u, 10.6 * u, ink)
+        }
+        .Signal => {
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.0 * u), 1.3 * u, 0.0, 6.283185, round_stroke(ink, w * 1.1))
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.0 * u), 3.6 * u, -0.85, 0.85, thin)
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.0 * u), 3.6 * u, 2.29, 3.99, thin)
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.0 * u), 6.0 * u, -0.95, 0.95, thin)
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.0 * u), 6.0 * u, 2.19, 4.09, thin)
+        }
+        .Spinner => {
+            let track = round_stroke(ink.with_alpha(0.25), w)
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.0 * u), 5.0 * u, 0.0, 6.283185, track)
+            let spin_st = ui.canvas.StrokeStyle {
+                width: w * 1.15,
+                ink,
+                caps: ui.CAP_ROUND,
+                drift: ui.canvas.Drift.Spin { rad_per_s: 5.5 },
+            }
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.0 * u), 5.0 * u, 0.0, 2.3, spin_st)
+        }
+        .Grid => {
+            draw_rect_stroke(mut c, 2.5 * u, 2.5 * u, 6.8 * u, 6.8 * u, thin)
+            draw_rect_stroke(mut c, 9.2 * u, 2.5 * u, 13.5 * u, 6.8 * u, thin)
+            draw_rect_stroke(mut c, 2.5 * u, 9.2 * u, 6.8 * u, 13.5 * u, thin)
+            draw_rect_stroke(mut c, 9.2 * u, 9.2 * u, 13.5 * u, 13.5 * u, thin)
+        }
+        .Sparkles => {
+            c.line(ui.canvas.Pt.new(7.5 * u, 2.2 * u), ui.canvas.Pt.new(7.5 * u, 13.2 * u), st)
+            c.line(ui.canvas.Pt.new(2.0 * u, 7.7 * u), ui.canvas.Pt.new(13.0 * u, 7.7 * u), st)
+            c.line(ui.canvas.Pt.new(4.4 * u, 4.6 * u), ui.canvas.Pt.new(10.6 * u, 10.8 * u), thin)
+            c.line(ui.canvas.Pt.new(10.6 * u, 4.6 * u), ui.canvas.Pt.new(4.4 * u, 10.8 * u), thin)
+        }
+        .Image => {
+            draw_rect_stroke(mut c, 2.2 * u, 3.0 * u, 13.8 * u, 13.0 * u, st)
+            c.line(ui.canvas.Pt.new(3.0 * u, 11.4 * u), ui.canvas.Pt.new(6.4 * u, 8.0 * u), thin)
+            c.line(ui.canvas.Pt.new(6.4 * u, 8.0 * u), ui.canvas.Pt.new(9.0 * u, 10.4 * u), thin)
+            c.line(ui.canvas.Pt.new(9.0 * u, 10.4 * u), ui.canvas.Pt.new(11.0 * u, 8.4 * u), thin)
+            c.line(ui.canvas.Pt.new(11.0 * u, 8.4 * u), ui.canvas.Pt.new(13.2 * u, 11.4 * u), thin)
+            c.arc(ui.canvas.Pt.new(10.8 * u, 5.6 * u), 0.9 * u, 0.0, 6.283185, thin)
+        }
+        .Film => {
+            draw_rect_stroke(mut c, 2.2 * u, 3.0 * u, 13.8 * u, 13.0 * u, st)
+            c.line(ui.canvas.Pt.new(4.8 * u, 3.0 * u), ui.canvas.Pt.new(4.8 * u, 13.0 * u), thin)
+            c.line(ui.canvas.Pt.new(11.2 * u, 3.0 * u), ui.canvas.Pt.new(11.2 * u, 13.0 * u), thin)
+            draw_play_tri(mut c, 6.8 * u, 5.8 * u, 10.0 * u, 8.0 * u, 10.2 * u, ink)
+        }
+        .Offline => {
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.0 * u), 5.4 * u, 0.0, 6.283185, st)
+            c.line(ui.canvas.Pt.new(5.4 * u, 8.1 * u), ui.canvas.Pt.new(7.2 * u, 10.1 * u), st)
+            c.line(ui.canvas.Pt.new(7.2 * u, 10.1 * u), ui.canvas.Pt.new(10.9 * u, 6.0 * u), st)
+        }
+        .Check => {
+            c.line(ui.canvas.Pt.new(3.2 * u, 8.2 * u), ui.canvas.Pt.new(6.4 * u, 11.6 * u), st)
+            c.line(ui.canvas.Pt.new(6.4 * u, 11.6 * u), ui.canvas.Pt.new(13.0 * u, 4.6 * u), st)
+        }
+        .Folder => {
+            c.line(ui.canvas.Pt.new(2.2 * u, 3.6 * u), ui.canvas.Pt.new(6.4 * u, 3.6 * u), st)
+            c.line(ui.canvas.Pt.new(6.4 * u, 3.6 * u), ui.canvas.Pt.new(7.8 * u, 5.2 * u), st)
+            c.line(ui.canvas.Pt.new(7.8 * u, 5.2 * u), ui.canvas.Pt.new(13.8 * u, 5.2 * u), st)
+            c.line(ui.canvas.Pt.new(13.8 * u, 5.2 * u), ui.canvas.Pt.new(13.8 * u, 12.6 * u), st)
+            c.line(ui.canvas.Pt.new(13.8 * u, 12.6 * u), ui.canvas.Pt.new(2.2 * u, 12.6 * u), st)
+            c.line(ui.canvas.Pt.new(2.2 * u, 12.6 * u), ui.canvas.Pt.new(2.2 * u, 3.6 * u), st)
+        }
+        .Refresh => {
+            c.arc(ui.canvas.Pt.new(8.0 * u, 8.2 * u), 4.7 * u, -0.5, 4.15, st)
+            c.line(ui.canvas.Pt.new(10.5 * u, 3.6 * u), ui.canvas.Pt.new(13.0 * u, 4.4 * u), st)
+            c.line(ui.canvas.Pt.new(12.8 * u, 1.8 * u), ui.canvas.Pt.new(13.0 * u, 4.4 * u), st)
+        }
+        .Trash => {
+            c.line(ui.canvas.Pt.new(3.0 * u, 4.4 * u), ui.canvas.Pt.new(13.0 * u, 4.4 * u), st)
+            c.line(ui.canvas.Pt.new(6.0 * u, 4.4 * u), ui.canvas.Pt.new(6.4 * u, 2.8 * u), thin)
+            c.line(ui.canvas.Pt.new(6.4 * u, 2.8 * u), ui.canvas.Pt.new(9.6 * u, 2.8 * u), thin)
+            c.line(ui.canvas.Pt.new(9.6 * u, 2.8 * u), ui.canvas.Pt.new(10.0 * u, 4.4 * u), thin)
+            c.line(ui.canvas.Pt.new(4.2 * u, 4.6 * u), ui.canvas.Pt.new(4.8 * u, 13.2 * u), st)
+            c.line(ui.canvas.Pt.new(4.8 * u, 13.2 * u), ui.canvas.Pt.new(11.2 * u, 13.2 * u), st)
+            c.line(ui.canvas.Pt.new(11.2 * u, 13.2 * u), ui.canvas.Pt.new(11.8 * u, 4.6 * u), st)
+            c.line(ui.canvas.Pt.new(6.8 * u, 6.8 * u), ui.canvas.Pt.new(6.8 * u, 11.0 * u), thin)
+            c.line(ui.canvas.Pt.new(9.2 * u, 6.8 * u), ui.canvas.Pt.new(9.2 * u, 11.0 * u), thin)
+        }
+        .Sliders => {
+            c.line(ui.canvas.Pt.new(2.4 * u, 4.2 * u), ui.canvas.Pt.new(13.6 * u, 4.2 * u), thin)
+            c.line(ui.canvas.Pt.new(2.4 * u, 8.0 * u), ui.canvas.Pt.new(13.6 * u, 8.0 * u), thin)
+            c.line(ui.canvas.Pt.new(2.4 * u, 11.8 * u), ui.canvas.Pt.new(13.6 * u, 11.8 * u), thin)
+            c.line(ui.canvas.Pt.new(5.5 * u, 2.8 * u), ui.canvas.Pt.new(5.5 * u, 5.6 * u), st)
+            c.line(ui.canvas.Pt.new(10.5 * u, 6.6 * u), ui.canvas.Pt.new(10.5 * u, 9.4 * u), st)
+            c.line(ui.canvas.Pt.new(6.8 * u, 10.4 * u), ui.canvas.Pt.new(6.8 * u, 13.2 * u), st)
+        }
+        .Gauge => {
+            c.arc(ui.canvas.Pt.new(8.0 * u, 9.6 * u), 5.2 * u, 3.14159, 6.283185, st)
+            c.line(ui.canvas.Pt.new(8.0 * u, 9.6 * u), ui.canvas.Pt.new(11.3 * u, 5.9 * u), st)
+            c.arc(ui.canvas.Pt.new(8.0 * u, 9.6 * u), 1.0 * u, 0.0, 6.283185, st)
+        }
+        .Monitor => {
+            draw_rect_stroke(mut c, 2.2 * u, 3.0 * u, 13.8 * u, 10.6 * u, st)
+            c.line(ui.canvas.Pt.new(8.0 * u, 10.8 * u), ui.canvas.Pt.new(8.0 * u, 13.0 * u), st)
+            c.line(ui.canvas.Pt.new(5.2 * u, 13.0 * u), ui.canvas.Pt.new(10.8 * u, 13.0 * u), st)
+        }
+        .Battery => {
+            draw_rect_stroke(mut c, 2.0 * u, 4.6 * u, 12.6 * u, 11.4 * u, st)
+            c.line(ui.canvas.Pt.new(13.8 * u, 6.8 * u), ui.canvas.Pt.new(13.8 * u, 9.2 * u), st)
+            c.line(ui.canvas.Pt.new(7.8 * u, 6.0 * u), ui.canvas.Pt.new(6.2 * u, 8.2 * u), thin)
+            c.line(ui.canvas.Pt.new(6.2 * u, 8.2 * u), ui.canvas.Pt.new(8.6 * u, 8.2 * u), thin)
+            c.line(ui.canvas.Pt.new(8.6 * u, 8.2 * u), ui.canvas.Pt.new(7.0 * u, 10.2 * u), thin)
+        }
+        .Activity => {
+            c.line(ui.canvas.Pt.new(2.0 * u, 8.2 * u), ui.canvas.Pt.new(4.8 * u, 8.2 * u), st)
+            c.line(ui.canvas.Pt.new(4.8 * u, 8.2 * u), ui.canvas.Pt.new(6.6 * u, 3.4 * u), st)
+            c.line(ui.canvas.Pt.new(6.6 * u, 3.4 * u), ui.canvas.Pt.new(9.4 * u, 12.6 * u), st)
+            c.line(ui.canvas.Pt.new(9.4 * u, 12.6 * u), ui.canvas.Pt.new(11.2 * u, 8.2 * u), st)
+            c.line(ui.canvas.Pt.new(11.2 * u, 8.2 * u), ui.canvas.Pt.new(14.0 * u, 8.2 * u), st)
+        }
+    }
+}
+
+pub fn draw_icon(mut v: ui.View<Msg>, key: str, kind: IconKind, size_pt: f32, ink: ui.Color) {
+    draw_icon_layer(mut v, key, kind, size_pt, ink, false)
+}
+
+pub fn draw_icon_overlay(mut v: ui.View<Msg>, key: str, kind: IconKind, size_pt: f32, ink: ui.Color) {
+    draw_icon_layer(mut v, key, kind, size_pt, ink, true)
+}
+
+priv fn draw_icon_layer(mut v: ui.View<Msg>, key: str, kind: IconKind, size_pt: f32, ink: ui.Color, overlay: bool) {
+    let sz = ui.Size { w: size_pt, h: size_pt }
+    if kind == .Spinner {
+        let st = v.style(ui.Style { overlay })
+        v.canvas_styled(key, sz, st, |mut c, _t| {
+            paint_vector_icon(mut c, kind, size_pt, ink, overlay)
+        })
+    } else {
+        let st = v.style(ui.Style { overlay })
+        v.canvas_static_styled(key, sz, st, |mut c| {
+            paint_vector_icon(mut c, kind, size_pt, ink, overlay)
+        })
+    }
+}

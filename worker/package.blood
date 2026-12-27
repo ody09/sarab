@@ -1,9 +1,16 @@
 /// Lightweight Sarab wallpaper worker: Win32 desktop host behind icons, GPU video playback, procedural scenes, picture rendering.
 Package {
     name: "sarab.worker"
-    version: "0.1.0"
+    version: "0.3.2"
     entry: "sarab.worker.main"
     src: "src"
+    windows: Windows {
+        icon: "platform/sarab.ico"
+        product: "Sarab"
+        description: "Sarab Lightweight Desktop Wallpaper Worker"
+        company: "ody09"
+        copyright: "MIT License"
+    }
     deps: [
         Dep { name: "sarab" }
         Dep { name: "image", source: .Blood }

@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "../../assets/sarab_icon_rgba.h"
 #include <stdio.h>
 #include <math.h>
 
@@ -452,6 +453,20 @@ static uint32_t current_pause_flags(SarabHost *h) {
 // ---------------------------------------------------------------------------
 
 static HICON make_icon(void) {
+    HINSTANCE exe_inst = GetModuleHandleW(NULL);
+    if (exe_inst) {
+        HICON res_icon = (HICON)LoadImageW(
+            exe_inst,
+            MAKEINTRESOURCEW(1),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            0u
+        );
+        if (res_icon) {
+            return res_icon;
+        }
+    }
     const int S = 32;
     BITMAPV5HEADER bi;
     memset(&bi, 0, sizeof(bi));
@@ -472,34 +487,7 @@ static HICON make_icon(void) {
     if (!color || !bits) {
         return NULL;
     }
-    uint32_t *px = (uint32_t *)bits;
-    for (int y = 0; y < S; y++) {
-        for (int x = 0; x < S; x++) {
-            double dx = (double)x + 0.5 - 16.0;
-            double dy = (double)y + 0.5 - 16.0;
-            double d = sqrt(dx * dx + dy * dy);
-            if (d > 15.0) {
-                px[y * S + x] = 0u;
-                continue;
-            }
-            double tt = (double)y / 31.0;
-            int r = (int)(34.0 + 126.0 * tt);
-            int g = (int)(214.0 - 118.0 * tt);
-            int b = (int)(198.0 + 46.0 * tt);
-            double band = 9.0 + 4.5 * sin(((double)x + (double)y * 0.55) * 0.21);
-            if (fabs((double)y - band) < 2.1) {
-                r = 240;
-                g = 250;
-                b = 255;
-            }
-            double edge = 15.0 - d;
-            int a = edge >= 1.6 ? 255 : (int)(255.0 * (edge / 1.6));
-            if (a < 0) {
-                a = 0;
-            }
-            px[y * S + x] = ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-        }
-    }
+    memcpy(bits, SARAB_ICON_32, sizeof(SARAB_ICON_32));
     static const uint16_t mask_bits[64];
     HBITMAP mask = CreateBitmap(S, S, 1, 1, mask_bits);
     HICON icon = NULL;

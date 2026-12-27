@@ -947,8 +947,8 @@ priv fn apply_wallpaper_id(mut s: AppState, id: str) needs { std.sys.Fs } {
 priv fn app_shell(_s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(1180.0, 780.0),
-            min: .Some(ui.app.Size.new(980.0, 660.0)),
+            initial_size: ui.app.Size.new(1260.0, 820.0),
+            min: .Some(ui.app.Size.new(1040.0, 680.0)),
             close: .Close,
         },
         theme: .Dark,
@@ -1246,38 +1246,116 @@ priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { H
 // View Helpers & Components
 // ---------------------------------------------------------------------------
 
-priv fn draw_pill_btn(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color, border_col: ui.Color, h: f32, move msg: Msg) {
-    let st = v.style(ui.Style {
-        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center),
-        bg: .Some(bg),
-        hover_bg: .Some(bg.with_alpha(if bg.a < 0.5 { 0.28 } else { 0.92 })),
-        border_w: 1.0,
-        border: .Some(border_col),
-        color: .Some(fg),
-        radius: 6.0,
-        pad: ui.Insets.xy(10.0, 4.0),
-    })
-    v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
+priv fn clamp_status_title(t: view str) -> str {
+    let trimmed = t.trim()
+    if trimmed.len() <= 28u64 {
+        return trimmed
+    }
+    let end = trimmed.floor_char_boundary(27u64)
+    "${trimmed[0u64..end]}..."
 }
 
-priv fn draw_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+priv fn draw_pill_btn_styled(mut v: ui.View<Msg>, key: str, icon: Option<IconKind>, icon_pt: f32, pad_x: f32, font_pt: f32, label: str, fg: ui.Color, bg: ui.Color, border_col: ui.Color, h: f32, overlay: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(bg.with_alpha(if bg.a < 0.5 { 0.28 } else { 0.92 })),
+        pressed_bg: .Some(bg.with_alpha(if bg.a < 0.5 { 0.42 } else { 0.80 })),
+        border_w: 1.0,
+        border: .Some(border_col),
+        hover_border: .Some(fg.with_alpha(0.65)),
+        radius: 6.0,
+        pad: ui.Insets.xy(pad_x, 4.0),
+        overlay,
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.aligned(font_pt, ui.FACE_MEDIUM, .Center),
+        color: .Some(fg),
+        overlay,
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: h }, gap: 5.0, align: .Center, justify: .Center }, |mut v| {
+        v.on_click(move msg)
+        v.describe_click_label(label.clone())
+        if icon is .Some(ic) {
+            draw_icon_layer(mut v, "ic", ic, icon_pt, fg, overlay)
+        }
+        v.text("lbl", label, txt_st)
+    })
+}
+
+priv fn draw_pill_btn_icon(mut v: ui.View<Msg>, key: str, icon: Option<IconKind>, label: str, fg: ui.Color, bg: ui.Color, border_col: ui.Color, h: f32, overlay: bool, move msg: Msg) {
+    draw_pill_btn_styled(mut v, key, icon, 13.0, 9.0, 11.5, label, fg, bg, border_col, h, overlay, move msg)
+}
+
+priv fn draw_pill_btn(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color, border_col: ui.Color, h: f32, move msg: Msg) {
+    draw_pill_btn_icon(mut v, key, .None, label, fg, bg, border_col, h, false, move msg)
+}
+
+priv fn draw_tab(mut v: ui.View<Msg>, key: str, icon: IconKind, label: str, active: bool, move msg: Msg) {
     let fg = if active { col_teal() } else { col_muted() }
     let bg = if active { col_teal().with_alpha(0.15) } else { col_surface() }
     let bd = if active { col_teal().with_alpha(0.55) } else { col_border() }
-    draw_pill_btn(mut v, key, label, fg, bg, bd, 28.0, move msg)
+    draw_pill_btn_styled(mut v, key, .Some(icon), 11.5, 7.5, 11.0, label, fg, bg, bd, 27.0, false, move msg)
+}
+
+priv fn draw_compact_tool(mut v: ui.View<Msg>, key: str, icon: IconKind, label: str, fg: ui.Color, bg: ui.Color, bd: ui.Color, move msg: Msg) {
+    draw_pill_btn_styled(mut v, key, .Some(icon), 11.5, 7.5, 11.0, label, fg, bg, bd, 27.0, false, move msg)
+}
+
+priv fn draw_solid_cta_icon(mut v: ui.View<Msg>, key: str, icon: Option<IconKind>, label: str, fg: ui.Color, bg: ui.Color, hover: ui.Color, fill_w: bool, h: f32, overlay: bool, move msg: Msg) {
+    let w: ui.Sizing = if fill_w { .Fill } else { .Hug }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(bg.with_alpha(0.85)),
+        radius: 7.0,
+        pad: ui.Insets.xy(13.0, 5.0),
+        overlay,
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
+        color: .Some(fg),
+        overlay,
+    })
+    v.row(key, ui.Box { style: st, w, h: .Fixed { pt: h }, gap: 7.0, align: .Center, justify: .Center }, |mut v| {
+        v.on_click(move msg)
+        v.describe_click_label(label.clone())
+        if icon is .Some(ic) {
+            draw_icon_layer(mut v, "ic", ic, 13.5, fg, overlay)
+        }
+        v.text("lbl", label, txt_st)
+    })
 }
 
 priv fn draw_solid_cta(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color, hover: ui.Color, fill_w: bool, h: f32, move msg: Msg) {
-    let w: ui.Sizing = if fill_w { .Fill } else { .Hug }
-    let st = v.style(ui.Style {
-        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
-        bg: .Some(bg),
-        hover_bg: .Some(hover),
-        color: .Some(fg),
-        radius: 7.0,
-        pad: ui.Insets.xy(13.0, 5.0),
+    draw_solid_cta_icon(mut v, key, .None, label, fg, bg, hover, fill_w, h, false, move msg)
+}
+
+priv fn draw_empty_card(mut v: ui.View<Msg>, key: str, icon: IconKind, title: str, subtitle: str, action_lbl: str, action_icon: IconKind, overlay: bool, move msg: Msg) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_surface()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        radius: 12.0,
+        pad: ui.Insets.xy(28.0, 26.0),
+        overlay,
     })
-    v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
+    let well_st = v.style(ui.Style {
+        bg: .Some(col_teal().with_alpha(0.12)),
+        border_w: 1.0,
+        border: .Some(col_teal().with_alpha(0.35)),
+        corners: .Circle,
+        overlay,
+    })
+    let h_st = v.style(ui.Style { font: ui.Font.aligned(14.5, ui.FACE_SEMIBOLD, .Center), color: .Some(col_text()), overlay })
+    let s_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(col_muted()), overlay })
+    v.col(key, ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        v.col("ic_well", ui.Box { style: well_st, w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center }, |mut v| {
+            draw_icon_layer(mut v, "ic", icon, 22.0, col_teal(), overlay)
+        })
+        v.text("h", title, h_st)
+        v.text("s", subtitle, s_st)
+        draw_pill_btn_icon(mut v, "cta", .Some(action_icon), action_lbl, col_text(), col_card(), col_border_hi(), 30.0, overlay, move msg)
+    })
 }
 
 priv fn draw_progress_track(mut v: ui.View<Msg>, key: str, pct_x10: u32, accent: ui.Color, width_pt: f32) {
@@ -1327,14 +1405,19 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(14.0, 9.0),
     })
     let srch_id = v.scope_id().child("search_box")
-    let srch_st = v.style(ui.Style {
+    let srch_wrap_st = v.style(ui.Style {
         bg: .Some(col_well()),
-        color: .Some(col_text()),
         border_w: 1.0,
         border: .Some(col_border()),
         focus_for: srch_id,
+        radius: 7.0,
+        pad: ui.Insets.xy(9.0, 0.0),
+    })
+    let srch_st = v.style(ui.Style {
+        bg: .Some(col_well()),
+        color: .Some(col_text()),
         radius: 6.0,
-        pad: ui.Insets.xy(10.0, 5.0),
+        pad: ui.Insets.xy(4.0, 5.0),
         font: ui.Font.sized(12.0, ui.FACE_REGULAR),
     })
 
@@ -1342,13 +1425,15 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
     let dl_total = s.downloads.len()
 
     v.row("topbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }, |mut v| {
+            draw_icon(mut v, "brand_logo", .Brand, 22.0, col_teal())
             let title_st = v.style(ui.Style {
                 font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
                 color: .Some(col_text()),
             })
             v.text("app_name", "Sarab", title_st)
 
+            let short_t = clamp_status_title(s.status.title)
             let (dot_col, status_txt) = if !s.worker_online {
                 (col_faint(), "Worker offline")
             } else if s.status.pause_flags != 0u32 {
@@ -1356,9 +1441,9 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
             } else if s.status.wallpaper.starts_with("youtube:") {
                 let yid = s.status.wallpaper[8..].trim()
                 let is_off = contains_str(s.cached_yt_ids.view_of(), yid)
-                (col_teal(), if is_off { "Playing · ${s.status.title}" } else { "Live · ${s.status.title}" })
+                (col_teal(), if is_off { "Playing · ${short_t}" } else { "Live · ${short_t}" })
             } else {
-                (col_teal(), "Playing · ${s.status.title}")
+                (col_teal(), "Playing · ${short_t}")
             }
 
             let pill_st = v.style(ui.Style {
@@ -1380,10 +1465,11 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
             })
         })
 
-        v.row("search_wrap", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            v.text_field("search_box", "Search scenes, videos, or YouTube...", s.search_field, ui.FieldSpec { style: srch_st, w: .Fill, h: .Fixed { pt: 29.0 } }, |move c| Msg.SearchEdit { change: move c })
+        v.row("search_wrap", ui.Box { style: srch_wrap_st, w: .Fill, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center }, |mut v| {
+            draw_icon(mut v, "srch_ic", .Search, 13.0, col_faint())
+            v.text_field("search_box", "Search scenes, videos, or YouTube...", s.search_field, ui.FieldSpec { style: srch_st, w: .Fill, h: .Fixed { pt: 26.0 } }, |move c| Msg.SearchEdit { change: move c })
             if s.search_field.value.len() > 0u64 {
-                ui.kit.button(mut v, "clr_search", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.ClearSearch)
+                draw_pill_btn_icon(mut v, "clr_search", .Some(.Close), "Clear", col_muted(), col_card(), col_border(), 22.0, false, Msg.ClearSearch)
             }
         })
 
@@ -1398,15 +1484,16 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
             let dl_fg = if s.show_downloads || active_dl > 0u64 { col_teal() } else { col_text() }
             let dl_bg = if s.show_downloads || active_dl > 0u64 { col_teal().with_alpha(0.16) } else { col_card() }
             let dl_bd = if s.show_downloads || active_dl > 0u64 { col_teal().with_alpha(0.55) } else { col_border() }
-            draw_pill_btn(mut v, "dl_drawer_btn", dl_lbl, dl_fg, dl_bg, dl_bd, 28.0, Msg.ToggleDownloadsDrawer)
+            draw_pill_btn_icon(mut v, "dl_drawer_btn", .Some(.Download), dl_lbl, dl_fg, dl_bg, dl_bd, 28.0, false, Msg.ToggleDownloadsDrawer)
 
-            ui.kit.button(mut v, "next_btn", "Next", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.NextWallpaper)
+            draw_pill_btn_icon(mut v, "next_btn", .Some(.Next), "Next", col_text(), col_card(), col_border(), 28.0, false, Msg.NextWallpaper)
+            let pause_ic = if s.config.user_paused { IconKind.Play } else { IconKind.Pause }
             let pause_lbl = if s.config.user_paused { "Resume" } else { "Pause" }
-            ui.kit.button(mut v, "pause_btn", pause_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.TogglePause)
+            draw_pill_btn_icon(mut v, "pause_btn", .Some(pause_ic), pause_lbl, col_text(), col_card(), col_border(), 28.0, false, Msg.TogglePause)
             if s.worker_online {
-                ui.kit.button(mut v, "worker_btn", "Stop worker", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, Msg.ToggleWorker)
+                draw_pill_btn_icon(mut v, "worker_btn", .Some(.Stop), "Stop worker", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 28.0, false, Msg.ToggleWorker)
             } else {
-                draw_solid_cta(mut v, "worker_btn", "Start worker", col_on_teal(), col_teal(), col_teal_bright(), false, 28.0, Msg.ToggleWorker)
+                draw_solid_cta_icon(mut v, "worker_btn", .Some(.Power), "Start worker", col_on_teal(), col_teal(), col_teal_bright(), false, 28.0, false, Msg.ToggleWorker)
             }
         })
     })
@@ -1421,25 +1508,34 @@ priv fn draw_youtube_bar(s: AppState, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(12.0, 9.0),
     })
     let fld_id = v.scope_id().child("yt_url")
-    let fld_st = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 6.0),
-        radius: 6.0,
-        focus_for: fld_id,
+    let fld_wrap_st = v.style(ui.Style {
         bg: .Some(col_well()),
-        color: .Some(col_text()),
         border_w: 1.0,
         border: .Some(col_border()),
+        focus_for: fld_id,
+        radius: 7.0,
+        pad: ui.Insets.xy(9.0, 0.0),
+    })
+    let fld_st = v.style(ui.Style {
+        pad: ui.Insets.xy(4.0, 5.0),
+        radius: 6.0,
+        bg: .Some(col_well()),
+        color: .Some(col_text()),
         font: ui.Font.sized(12.0, ui.FACE_REGULAR),
     })
     v.row("yt_bar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-        v.text_field("yt_url", "Paste YouTube URL or video ID to stream live...", s.yt_field, ui.FieldSpec { style: fld_st, w: .Fill, h: .Fixed { pt: 31.0 } }, |move c| Msg.YtEdit { change: move c })
+        v.row("yt_in_wrap", ui.Box { style: fld_wrap_st, w: .Fill, h: .Fixed { pt: 31.0 }, gap: 7.0, align: .Center }, |mut v| {
+            draw_icon(mut v, "yt_ic", .YouTube, 14.0, col_teal())
+            v.text_field("yt_url", "Paste YouTube URL or video ID to stream live...", s.yt_field, ui.FieldSpec { style: fld_st, w: .Fill, h: .Fixed { pt: 27.0 } }, |move c| Msg.YtEdit { change: move c })
+        })
         ui.kit.segments(mut v, "yt_q", ["1080p", "2K", "4K"], s.yt_height_ix, 150.0, .Dark, { ix => Msg.SetYtHeight { ix } })
+        let stream_ic = if s.yt_resolving { IconKind.Spinner } else { IconKind.Signal }
         let stream_lbl = if s.yt_resolving { "Resolving..." } else { "Stream Live" }
-        draw_solid_cta(mut v, "yt_stream", stream_lbl, col_on_teal(), col_teal(), col_teal_bright(), false, 31.0, Msg.StreamYouTube)
+        draw_solid_cta_icon(mut v, "yt_stream", .Some(stream_ic), stream_lbl, col_on_teal(), col_teal(), col_teal_bright(), false, 31.0, false, Msg.StreamYouTube)
         if s.yt_resolving {
-            draw_pill_btn(mut v, "yt_cancel_res", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 31.0, Msg.CancelStreamResolve)
+            draw_pill_btn_icon(mut v, "yt_cancel_res", .Some(.Close), "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 31.0, false, Msg.CancelStreamResolve)
         } else {
-            draw_pill_btn(mut v, "yt_dl_bar", "Download", col_text(), col_card(), col_border_hi(), 31.0, Msg.QueueDownloadFromBar)
+            draw_pill_btn_icon(mut v, "yt_dl_bar", .Some(.Download), "Download", col_text(), col_card(), col_border_hi(), 31.0, false, Msg.QueueDownloadFromBar)
         }
     })
 }
@@ -1479,20 +1575,23 @@ priv fn draw_transfer_banner(s: AppState, mut v: ui.View<Msg>) {
             "Starting ${job.max_height}p transfer..."
         }
         v.row("dl_banner", ui.Box { style: strip_st, w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.col("dl_info", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
-                v.row("dl_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                    v.text("dl_title", job.title, t_st)
-                    v.text("dl_meta", stats, m_st)
+            v.row("dl_left", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                draw_icon(mut v, "dl_ic", if is_paused { .Pause } else { .Download }, 16.0, accent)
+                v.col("dl_info", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                    v.row("dl_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                        v.text("dl_title", job.title, t_st)
+                        v.text("dl_meta", stats, m_st)
+                    })
+                    draw_progress_track(mut v, "dl_prog", job.pct_x10, accent, 420.0)
                 })
-                draw_progress_track(mut v, "dl_prog", job.pct_x10, accent, 520.0)
             })
             v.row("dl_btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
                 if is_paused {
-                    draw_solid_cta(mut v, "b_resume", "Resume", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, Msg.ResumeDownload { id: job.id.clone() })
+                    draw_solid_cta_icon(mut v, "b_resume", .Some(.Play), "Resume", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, false, Msg.ResumeDownload { id: job.id.clone() })
                 } else {
-                    draw_pill_btn(mut v, "b_pause", "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 26.0, Msg.PauseDownload { id: job.id.clone() })
+                    draw_pill_btn_icon(mut v, "b_pause", .Some(.Pause), "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 26.0, false, Msg.PauseDownload { id: job.id.clone() })
                 }
-                draw_pill_btn(mut v, "b_cancel", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, Msg.CancelDownload { id: job.id.clone() })
+                draw_pill_btn_icon(mut v, "b_cancel", .Some(.Close), "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, false, Msg.CancelDownload { id: job.id.clone() })
             })
         })
     }
@@ -1566,18 +1665,21 @@ priv fn draw_card(s: AppState, mut v: ui.View<Msg>, entry_ix: u64, entry: sarab.
 
     v.col_ix(entry_ix, ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
         v.on_click(Msg.SelectEntry { index: entry_ix })
-        v.col("frame", ui.Box { style: thumb_box_st, w: .Fill, h: .Fixed { pt: 170.0 }, align: .Center, justify: .Center }, |mut v| {
+        v.col("frame", ui.Box { style: thumb_box_st, w: .Fill, h: .Fixed { pt: 170.0 }, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
             if !thumb_img.is_none() {
                 v.image("img", ui.Size { w: 302.0, h: 170.0 }, thumb_img)
             } else {
-                let badge_lbl = match entry.kind {
-                    .Video => "Extracting frame..."
-                    .YouTube => "YOUTUBE STREAM"
-                    _ => if failed { "Cannot decode image" } else { "Rendering preview..." }
+                let (ph_ic, badge_lbl) = match entry.kind {
+                    .Video => (IconKind.Film, "Extracting frame...")
+                    .YouTube => (IconKind.YouTube, "YouTube stream")
+                    .Scene => (IconKind.Sparkles, "Rendering preview...")
+                    .Picture => (IconKind.Image, if failed { "Cannot decode image" } else { "Loading preview..." })
                 }
+                let ic_col = if entry.kind == .Video || entry.kind == .YouTube { col_teal() } else { col_faint() }
+                draw_icon(mut v, "ph_ic", ph_ic, 28.0, ic_col)
                 let ph_st = v.style(ui.Style {
                     font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
-                    color: .Some(if entry.kind == .Video || entry.kind == .YouTube { col_teal() } else { col_faint() }),
+                    color: .Some(ic_col),
                 })
                 v.text("ph", badge_lbl, ph_st)
                 if entry.kind == .Video {
@@ -1587,7 +1689,16 @@ priv fn draw_card(s: AppState, mut v: ui.View<Msg>, entry_ix: u64, entry: sarab.
             }
         })
         v.row("info", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.text("title", entry.title, title_st)
+            let kind_ic = match entry.kind {
+                .Scene => IconKind.Sparkles
+                .Picture => IconKind.Image
+                .Video => IconKind.Film
+                .YouTube => if contains_str(s.cached_yt_ids.view_of(), entry.key) { IconKind.Offline } else { IconKind.Signal }
+            }
+            v.row("title_wrap", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                draw_icon(mut v, "k_ic", kind_ic, 12.5, if is_active { col_teal() } else { col_faint() })
+                v.text("title", entry.title, title_st)
+            })
             draw_badge_chip(mut v, "chip", chip_lbl, chip_fg, chip_bg)
         })
     })
@@ -1633,17 +1744,17 @@ priv fn draw_library_pane(s: AppState, mut v: ui.View<Msg>) {
 
         v.row("lib_header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
             v.row("tabs", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
-                draw_tab(mut v, "t_all", "All (${total_c})", s.active_tab == .All, Msg.SwitchTab { tab: .All })
-                draw_tab(mut v, "t_sc", "Scenes (${sc_c})", s.active_tab == .Scenes, Msg.SwitchTab { tab: .Scenes })
-                draw_tab(mut v, "t_pic", "Pictures (${pic_c})", s.active_tab == .Pictures, Msg.SwitchTab { tab: .Pictures })
-                draw_tab(mut v, "t_vid", "Videos (${vid_c})", s.active_tab == .Videos, Msg.SwitchTab { tab: .Videos })
-                draw_tab(mut v, "t_yt", "YouTube (${yt_c})", s.active_tab == .YouTube, Msg.SwitchTab { tab: .YouTube })
-                draw_tab(mut v, "t_off", "Offline (${off_c})", s.active_tab == .Offline, Msg.SwitchTab { tab: .Offline })
+                draw_tab(mut v, "t_all", .Grid, "All (${total_c})", s.active_tab == .All, Msg.SwitchTab { tab: .All })
+                draw_tab(mut v, "t_sc", .Sparkles, "Scenes (${sc_c})", s.active_tab == .Scenes, Msg.SwitchTab { tab: .Scenes })
+                draw_tab(mut v, "t_pic", .Image, "Pictures (${pic_c})", s.active_tab == .Pictures, Msg.SwitchTab { tab: .Pictures })
+                draw_tab(mut v, "t_vid", .Film, "Videos (${vid_c})", s.active_tab == .Videos, Msg.SwitchTab { tab: .Videos })
+                draw_tab(mut v, "t_yt", .YouTube, "YouTube (${yt_c})", s.active_tab == .YouTube, Msg.SwitchTab { tab: .YouTube })
+                draw_tab(mut v, "t_off", .Offline, "Offline (${off_c})", s.active_tab == .Offline, Msg.SwitchTab { tab: .Offline })
             })
             v.row("lib_tools", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                ui.kit.button(mut v, "open_pics", "Pictures", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.OpenPicturesFolder)
-                ui.kit.button(mut v, "open_vids", "Videos", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.OpenVideosFolder)
-                ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.Rescan)
+                draw_compact_tool(mut v, "open_pics", .Folder, "Pictures", col_muted(), col_surface(), col_border(), Msg.OpenPicturesFolder)
+                draw_compact_tool(mut v, "open_vids", .Folder, "Videos", col_muted(), col_surface(), col_border(), Msg.OpenVideosFolder)
+                draw_compact_tool(mut v, "refresh", .Refresh, "Refresh", col_text(), col_card(), col_border(), Msg.Rescan)
             })
         })
 
@@ -1656,23 +1767,23 @@ priv fn draw_library_pane(s: AppState, mut v: ui.View<Msg>) {
                 }
             })
             if visible_ix.len() == 0u64 {
-                let empty_msg = if s.search_field.value.trim().len() > 0u64 {
-                    "No wallpapers match \"${s.search_field.value.trim()}\"."
+                let (empty_ic, empty_msg) = if s.search_field.value.trim().len() > 0u64 {
+                    (IconKind.Search, "No wallpapers match \"${s.search_field.value.trim()}\".")
                 } else {
                     match s.active_tab {
-                        .Videos => "No local videos yet. Drop MP4, MKV, WebM, or MOV files in Videos\\Sarab."
-                        .YouTube => "No YouTube wallpapers yet. Paste a link above and click Stream Live."
-                        .Offline => "No offline items yet. Download a YouTube wallpaper or add local pictures/videos."
-                        _ => "No items in this category."
+                        .Videos => (IconKind.Film, "No local videos yet. Drop MP4, MKV, WebM, or MOV files in Videos\\Sarab.")
+                        .YouTube => (IconKind.YouTube, "No YouTube wallpapers yet. Paste a link above and click Stream Live.")
+                        .Offline => (IconKind.Offline, "No offline items yet. Download a YouTube wallpaper or add local pictures/videos.")
+                        _ => (IconKind.Grid, "No items in this category.")
                     }
                 }
-                ui.kit.empty_state(mut v, "empty", "[]", "Nothing here", empty_msg, "Refresh Library", .Dark, .Some(Msg.Rescan))
+                draw_empty_card(mut v, "empty", empty_ic, "Nothing here yet", empty_msg, "Refresh Library", .Refresh, false, Msg.Rescan)
             }
         })
     })
 }
 
-priv fn draw_toggle_row(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg) {
+priv fn draw_toggle_row(mut v: ui.View<Msg>, key: str, icon: IconKind, label: str, checked: bool, move msg: Msg) {
     let row_st = v.style(ui.Style {
         bg: .Some(col_well()),
         hover_bg: .Some(col_card_hover()),
@@ -1689,7 +1800,10 @@ priv fn draw_toggle_row(mut v: ui.View<Msg>, key: str, label: str, checked: bool
     v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
         v.on_click(move msg)
         v.describe_switch(checked)
-        v.text("lbl", label, lbl_st)
+        v.row("lbl_wrap", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
+            draw_icon(mut v, "ic", icon, 13.0, if checked { col_teal() } else { col_faint() })
+            v.text("lbl", label, lbl_st)
+        })
         v.row("track", ui.Box { style: track_st, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: if checked { .End } else { .Start } }, |mut v| {
             v.decorative()
             v.rect("knob", ui.Box { style: knob_st, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
@@ -1745,12 +1859,12 @@ priv fn draw_youtube_inspector_controls(s: AppState, mut v: ui.View<Msg>, yt_id:
                 draw_progress_track(mut v, "p", job.pct_x10, bar_col, 304.0)
                 v.row("dl_ctl", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     if is_paused {
-                        draw_solid_cta(mut v, "res", "Resume", col_on_teal(), col_teal(), col_teal_bright(), true, 28.0, Msg.ResumeDownload { id: yt_id.clone() })
+                        draw_solid_cta_icon(mut v, "res", .Some(.Play), "Resume", col_on_teal(), col_teal(), col_teal_bright(), true, 28.0, false, Msg.ResumeDownload { id: yt_id.clone() })
                     } else {
-                        draw_pill_btn(mut v, "pau", "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 28.0, Msg.PauseDownload { id: yt_id.clone() })
+                        draw_pill_btn_icon(mut v, "pau", .Some(.Pause), "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 28.0, false, Msg.PauseDownload { id: yt_id.clone() })
                     }
-                    draw_pill_btn(mut v, "can", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 28.0, Msg.CancelDownload { id: yt_id.clone() })
-                    draw_pill_btn(mut v, "rm", "Remove", col_muted(), col_card(), col_border(), 28.0, Msg.RemoveYouTube { id: yt_id.clone() })
+                    draw_pill_btn_icon(mut v, "can", .Some(.Close), "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 28.0, false, Msg.CancelDownload { id: yt_id.clone() })
+                    draw_pill_btn_icon(mut v, "rm", .Some(.Trash), "Remove", col_muted(), col_card(), col_border(), 28.0, false, Msg.RemoveYouTube { id: yt_id.clone() })
                 })
             })
             return
@@ -1770,8 +1884,8 @@ priv fn draw_youtube_inspector_controls(s: AppState, mut v: ui.View<Msg>, yt_id:
             v.col("yt_err_box", ui.Box { style: err_st, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                 v.text("e", err_msg, err_st)
                 v.row("ec", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                    draw_solid_cta(mut v, "ret", "Retry", col_on_teal(), col_teal(), col_teal_bright(), true, 26.0, Msg.ResumeDownload { id: yt_id.clone() })
-                    draw_pill_btn(mut v, "dis", "Dismiss", col_muted(), col_card(), col_border(), 26.0, Msg.DismissDownload { id: yt_id.clone() })
+                    draw_solid_cta_icon(mut v, "ret", .Some(.Refresh), "Retry", col_on_teal(), col_teal(), col_teal_bright(), true, 26.0, false, Msg.ResumeDownload { id: yt_id.clone() })
+                    draw_pill_btn_icon(mut v, "dis", .Some(.Close), "Dismiss", col_muted(), col_card(), col_border(), 26.0, false, Msg.DismissDownload { id: yt_id.clone() })
                 })
             })
         }
@@ -1779,12 +1893,12 @@ priv fn draw_youtube_inspector_controls(s: AppState, mut v: ui.View<Msg>, yt_id:
 
     v.row("yt_storage_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
         if offline {
-            draw_pill_btn(mut v, "del_mp4", "Delete MP4 (Keep Stream)", col_amber(), col_amber().with_alpha(0.12), col_amber().with_alpha(0.45), 30.0, Msg.DeleteOfflineCopy { id: yt_id.clone() })
+            draw_pill_btn_icon(mut v, "del_mp4", .Some(.Trash), "Delete MP4 (Keep Stream)", col_amber(), col_amber().with_alpha(0.12), col_amber().with_alpha(0.45), 30.0, false, Msg.DeleteOfflineCopy { id: yt_id.clone() })
         } else {
-            draw_pill_btn(mut v, "save_off", "Save Offline", col_text(), col_card(), col_border_hi(), 30.0, Msg.DownloadYouTube { id: yt_id.clone() })
-            draw_pill_btn(mut v, "ref_url", "Refresh Stream", col_muted(), col_well(), col_border(), 30.0, Msg.RefreshYouTubeStream { id: yt_id.clone() })
+            draw_pill_btn_icon(mut v, "save_off", .Some(.Download), "Save Offline", col_text(), col_card(), col_border_hi(), 30.0, false, Msg.DownloadYouTube { id: yt_id.clone() })
+            draw_pill_btn_icon(mut v, "ref_url", .Some(.Refresh), "Refresh Stream", col_muted(), col_well(), col_border(), 30.0, false, Msg.RefreshYouTubeStream { id: yt_id.clone() })
         }
-        draw_pill_btn(mut v, "rm_yt", "Remove", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 30.0, Msg.RemoveYouTube { id: yt_id.clone() })
+        draw_pill_btn_icon(mut v, "rm_yt", .Some(.Trash), "Remove", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 30.0, false, Msg.RemoveYouTube { id: yt_id.clone() })
     })
 }
 
@@ -1811,11 +1925,18 @@ priv fn draw_inspector_pane(s: AppState, mut v: ui.View<Msg>) {
             clip_children: true,
         })
         let (prev_img, _) = entry_thumb_id(s, s.selected_id)
-        v.col("preview_frame", ui.Box { style: preview_box_st, w: .Fixed { pt: 326.0 }, h: .Fixed { pt: 184.0 }, align: .Center, justify: .Center }, |mut v| {
+        v.col("preview_frame", ui.Box { style: preview_box_st, w: .Fixed { pt: 326.0 }, h: .Fixed { pt: 184.0 }, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
             if !prev_img.is_none() {
                 v.image("preview_img", ui.Size { w: 326.0, h: 184.0 }, prev_img)
             } else {
-                let ph = if s.selected_id.starts_with("video:") { "Extracting video frame..." } else if s.selected_id.starts_with("youtube:") { "YouTube Live Stream" } else { "Preview unavailable" }
+                let (ph_ic, ph) = if s.selected_id.starts_with("video:") {
+                    (IconKind.Film, "Extracting video frame...")
+                } else if s.selected_id.starts_with("youtube:") {
+                    (IconKind.YouTube, "YouTube live stream")
+                } else {
+                    (IconKind.Image, "Preview unavailable")
+                }
+                draw_icon(mut v, "prev_ic", ph_ic, 30.0, col_teal())
                 v.text("preview_none", ph, sub_st)
             }
         })
@@ -1831,8 +1952,9 @@ priv fn draw_inspector_pane(s: AppState, mut v: ui.View<Msg>) {
         })
 
         let is_live = s.worker_online && s.status.wallpaper == s.selected_id
+        let apply_ic = if is_live { IconKind.Check } else { IconKind.Sparkles }
         let apply_lbl = if is_live { "Active on desktop" } else { "Apply wallpaper" }
-        draw_solid_cta(mut v, "apply_btn", apply_lbl, col_on_teal(), col_teal(), col_teal_bright(), true, 33.0, Msg.ApplySelected)
+        draw_solid_cta_icon(mut v, "apply_btn", .Some(apply_ic), apply_lbl, col_on_teal(), col_teal(), col_teal_bright(), true, 33.0, false, Msg.ApplySelected)
 
         if s.selected_id.starts_with("youtube:") {
             draw_youtube_inspector_controls(s, mut v, s.selected_id[8..].clone())
@@ -1841,24 +1963,33 @@ priv fn draw_inspector_pane(s: AppState, mut v: ui.View<Msg>) {
         v.rect("div1", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
 
         v.col("quality_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-            v.text("q_lbl", "Scene render quality", label_st)
+            v.row("q_hdr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                draw_icon(mut v, "q_ic", .Sliders, 12.5, col_teal())
+                v.text("q_lbl", "Scene render quality", label_st)
+            })
             ui.kit.segments(mut v, "q_seg", ["Low", "Balanced", "High"], quality_index(s.config.quality), 326.0, .Dark, { ix => Msg.SetQuality { ix } })
         })
 
         v.col("fps_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-            v.text("fps_lbl", "Scene frame rate (videos auto-match)", label_st)
+            v.row("f_hdr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                draw_icon(mut v, "f_ic", .Gauge, 12.5, col_teal())
+                v.text("fps_lbl", "Scene frame rate (videos auto-match)", label_st)
+            })
             ui.kit.segments(mut v, "fps_seg", ["15", "24", "30", "60"], fps_index(s.config.fps), 326.0, .Dark, { ix => Msg.SetFps { ix } })
         })
 
         v.col("toggles", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
-            draw_toggle_row(mut v, "sw_fs", "Pause for fullscreen apps", s.config.pause_fullscreen, Msg.TogglePauseFullscreen)
-            draw_toggle_row(mut v, "sw_bat", "Pause on battery saver", s.config.pause_battery, Msg.TogglePauseBattery)
+            draw_toggle_row(mut v, "sw_fs", .Monitor, "Pause for fullscreen apps", s.config.pause_fullscreen, Msg.TogglePauseFullscreen)
+            draw_toggle_row(mut v, "sw_bat", .Battery, "Pause on battery saver", s.config.pause_battery, Msg.TogglePauseBattery)
         })
 
         v.rect("div2", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
 
         v.col("telemetry", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
-            v.text("t_lbl", "Engine telemetry", label_st)
+            v.row("t_hdr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                draw_icon(mut v, "t_ic", .Activity, 12.5, col_teal())
+                v.text("t_lbl", "Engine telemetry", label_st)
+            })
             if s.worker_online {
                 v.row("tr1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     draw_stat_tile(mut v, "m_ram", "Memory (WS / Priv)", "${format_mb(s.status.memory_bytes)} / ${format_mb(s.status.private_bytes)}", col_text())
@@ -1897,19 +2028,22 @@ priv fn draw_downloads_overlay(s: AppState, mut v: ui.View<Msg>) {
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(col_muted()) })
 
     v.row("dl_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(14.0) }, |mut v| {
-        v.col("dl_drawer", ui.Box { style: drawer_st, w: .Fixed { pt: 430.0 }, h: .Fill, gap: 12.0 }, |mut v| {
+        v.col("dl_drawer", ui.Box { style: drawer_st, w: .Fixed { pt: 460.0 }, h: .Fill, gap: 12.0 }, |mut v| {
             v.row("dl_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-                v.col("dl_hdr_txt", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
-                    v.text("h", "Downloads & Offline Storage", head_st)
-                    v.text("s", "Pause keeps .part progress; Delete MP4 keeps Live Stream", sub_st)
+                v.row("dl_hdr_row", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }, |mut v| {
+                    draw_icon_overlay(mut v, "dl_hdr_ic", .Download, 18.0, col_teal())
+                    v.col("dl_hdr_txt", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("h", "Downloads & Offline Storage", head_st)
+                        v.text("s", "Pause keeps .part progress · Delete removes MP4", sub_st)
+                    })
                 })
-                ui.kit.button(mut v, "close_dl", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.CloseDownloadsDrawer)
+                draw_pill_btn_icon(mut v, "close_dl", .Some(.Close), "Close", col_text(), col_card(), col_border(), 28.0, true, Msg.CloseDownloadsDrawer)
             })
 
             v.scroll("dl_list_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
                 v.col("dl_list", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }, |mut v| {
                     if s.downloads.len() == 0u64 {
-                        ui.kit.empty_state(mut v, "dl_empty", "[]", "No downloads yet", "YouTube links stream directly without filling your disk. Use Download or Save Offline anytime to keep a local copy.", "Close", .Dark, .Some(Msg.CloseDownloadsDrawer))
+                        draw_empty_card(mut v, "dl_empty", .Download, "No downloads yet", "YouTube links stream directly without filling your disk. Use Download or Save Offline anytime to keep a local copy.", "Close", .Close, true, Msg.CloseDownloadsDrawer)
                     } else {
                         for i in 0..s.downloads.len() {
                             let job = s.downloads[i]
@@ -1948,21 +2082,21 @@ priv fn draw_downloads_overlay(s: AppState, mut v: ui.View<Msg>) {
                                 v.row("j_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                                     match job.state {
                                         .Queued | .Downloading => {
-                                            draw_pill_btn(mut v, "jpause", "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 26.0, Msg.PauseDownload { id: job.id.clone() })
-                                            draw_pill_btn(mut v, "jcancel", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, Msg.CancelDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jpause", .Some(.Pause), "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 26.0, true, Msg.PauseDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jcancel", .Some(.Close), "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, true, Msg.CancelDownload { id: job.id.clone() })
                                         }
                                         .Paused => {
-                                            draw_solid_cta(mut v, "jres", "Resume", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, Msg.ResumeDownload { id: job.id.clone() })
-                                            draw_pill_btn(mut v, "jcan", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, Msg.CancelDownload { id: job.id.clone() })
+                                            draw_solid_cta_icon(mut v, "jres", .Some(.Play), "Resume", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, true, Msg.ResumeDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jcan", .Some(.Close), "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, true, Msg.CancelDownload { id: job.id.clone() })
                                         }
                                         .Done => {
-                                            draw_pill_btn(mut v, "jplay", "Apply", col_teal(), col_teal().with_alpha(0.14), col_teal().with_alpha(0.5), 26.0, Msg.RefreshYouTubeStream { id: job.id.clone() })
-                                            draw_pill_btn(mut v, "jdel", "Delete File", col_amber(), col_amber().with_alpha(0.12), col_amber().with_alpha(0.45), 26.0, Msg.DeleteOfflineCopy { id: job.id.clone() })
-                                            draw_pill_btn(mut v, "jdis", "Dismiss", col_muted(), col_well(), col_border(), 26.0, Msg.DismissDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jplay", .Some(.Play), "Apply", col_teal(), col_teal().with_alpha(0.14), col_teal().with_alpha(0.5), 26.0, true, Msg.RefreshYouTubeStream { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jdel", .Some(.Trash), "Delete File", col_amber(), col_amber().with_alpha(0.12), col_amber().with_alpha(0.45), 26.0, true, Msg.DeleteOfflineCopy { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jdis", .Some(.Close), "Dismiss", col_muted(), col_well(), col_border(), 26.0, true, Msg.DismissDownload { id: job.id.clone() })
                                         }
                                         .Failed | .Cancelled => {
-                                            draw_solid_cta(mut v, "jret", "Retry", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, Msg.ResumeDownload { id: job.id.clone() })
-                                            draw_pill_btn(mut v, "jdis", "Dismiss", col_muted(), col_well(), col_border(), 26.0, Msg.DismissDownload { id: job.id.clone() })
+                                            draw_solid_cta_icon(mut v, "jret", .Some(.Refresh), "Retry", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, true, Msg.ResumeDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jdis", .Some(.Close), "Dismiss", col_muted(), col_well(), col_border(), 26.0, true, Msg.DismissDownload { id: job.id.clone() })
                                         }
                                     }
                                 })
@@ -1980,20 +2114,22 @@ priv fn app_draw(s: AppState, mut v: ui.View<Msg>) {
         bg: .Some(col_canvas()),
         pad: ui.Insets.all(14.0),
     })
-    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
-        v.key(.Char { ch: 110u32 }, ui.Mods {}, Msg.NextWallpaper)
-        v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.Rescan)
-        if s.show_downloads {
-            v.key(.Escape, ui.Mods {}, Msg.CloseDownloadsDrawer)
-        } else {
-            v.key(.Escape, ui.Mods {}, Msg.Quit)
-        }
+    v.stack("frame_stack", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+            v.key(.Char { ch: 110u32 }, ui.Mods {}, Msg.NextWallpaper)
+            v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.Rescan)
+            if s.show_downloads {
+                v.key(.Escape, ui.Mods {}, Msg.CloseDownloadsDrawer)
+            } else {
+                v.key(.Escape, ui.Mods {}, Msg.Quit)
+            }
 
-        draw_topbar(s, mut v)
+            draw_topbar(s, mut v)
 
-        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
-            draw_library_pane(s, mut v)
-            draw_inspector_pane(s, mut v)
+            v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+                draw_library_pane(s, mut v)
+                draw_inspector_pane(s, mut v)
+            })
         })
 
         draw_downloads_overlay(s, mut v)

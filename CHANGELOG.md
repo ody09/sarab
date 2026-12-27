@@ -2,6 +2,16 @@
 
 All notable changes to **Sarab** are documented in this file.
 
+## [0.3.2] - 2026-12-27
+
+### Added & Improved
+- **Native Brand & System Tray Icons (`assets/sarab.ico`, `tools/gen_icon.py`, `worker/platform/win32_host.c`)**:
+  - Generated a multi-resolution (`16`–`256` px) Sarab mirage icon and embedded it natively via Blood's `windows: Windows { icon, product, description, ... }` manifest metadata into both `sarab.exe` and `sarab-manager.exe` (Explorer icons, taskbar, window titlebar, and PE version info).
+  - Updated the worker system tray icon in `win32_host.c` to load resource icon ID `1` with a matching 32×32 fallback pixel bitmap (`assets/sarab_icon_rgba.h`).
+- **Studio Nocturne Vector Icons & Layout Polish (`manager/src/icons.blood`, `manager/src/main.blood`)**:
+  - Added 26 crisp GPU vector icons rendered via `ui.View.canvas_static_styled` / `ui.View.canvas` across the topbar (Sarab emblem, search, Downloads, Next, Pause/Resume, Start/Stop), YouTube stream bar (with animated resolving spinner), library tabs/folders, card titles & placeholders, inspector sections, and the slide-out Downloads overlay.
+  - Wrapped Search and YouTube inputs in unified bordered containers, clamped overly long active status titles cleanly, fixed modal `v.stack` height for the Downloads drawer overlay, and refined default window sizing (`1260×820`) so all tabs and actions fit without truncation.
+
 ## [0.3.1] - 2026-12-27
 
 ### Fixed

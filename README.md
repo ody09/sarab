@@ -53,7 +53,7 @@ Plus support for:
 
 ## Download & Quick Start (Windows 10/11 x64)
 
-1. Download **`Sarab-v0.3.1-win64.zip`** from the [**Latest Release**](https://github.com/ody09/sarab/releases/latest).
+1. Download **`Sarab-v0.3.2-win64.zip`** from the [**Latest Release**](https://github.com/ody09/sarab/releases/latest).
 2. Extract the archive anywhere (e.g. `C:\Program Files\Sarab` or `Desktop\Sarab`).
 3. Run **`sarab-manager.exe`** to open the library, pick a scene/picture/video or paste a YouTube link, and click **Start worker**.
 4. Drop images into `%USERPROFILE%\Pictures\Sarab` or videos into `%USERPROFILE%\Videos\Sarab` and click **Refresh**.

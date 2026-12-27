@@ -1,9 +1,16 @@
 /// Sarab manager: native Blood UI to browse, preview and apply wallpapers, and control the worker.
 Package {
     name: "sarab.manager"
-    version: "0.1.0"
+    version: "0.3.2"
     entry: "sarab.manager.main"
     src: "src"
+    windows: Windows {
+        icon: "platform/sarab.ico"
+        product: "Sarab Manager"
+        description: "Sarab Desktop Wallpaper Studio & Library Manager"
+        company: "ody09"
+        copyright: "MIT License"
+    }
     deps: [
         Dep { name: "sarab" }
         Dep { name: "image", source: .Blood }
