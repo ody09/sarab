@@ -1,0 +1,54 @@
+/// Unit tests for YouTube download job tracking & state serialization.
+namespace sarab
+
+test "downloads: encode and decode jobs preserve state and metrics" {
+    let jobs = [
+        DownloadJob {
+            id: "AKfsikEXZHM",
+            title: "Galaxy Eye",
+            max_height: 1440u32,
+            state: .Downloading,
+            pid: 43210u64,
+            pct_x10: 624u32,
+            downloaded_str: "41.2 MB",
+            total_str: "66.0 MB",
+            speed_str: "14.5 MB/s",
+            eta_str: "00:02",
+            error: "",
+            updated_unix: 1798380000u64,
+        },
+        DownloadJob {
+            id: "LXb3EKWsInQ",
+            title: "Costa Rica",
+            max_height: 2160u32,
+            state: .Paused,
+            pid: 0u64,
+            pct_x10: 350u32,
+            downloaded_str: "70.0 MB",
+            total_str: "200.0 MB",
+            speed_str: "",
+            eta_str: "",
+            error: "",
+            updated_unix: 1798380010u64,
+        },
+    ]
+    let json = encode_downloads(jobs)
+    let out = decode_downloads(json)
+    assert out.len() == 2u64
+    assert out[0].id == "AKfsikEXZHM" && out[0].state == .Downloading && out[0].pid == 43210u64 && out[0].pct_x10 == 624u32
+    assert out[1].id == "LXb3EKWsInQ" && out[1].state == .Paused && out[1].max_height == 2160u32
+    assert decode_downloads("garbage").len() == 0u64
+}
+
+test "downloads: state labels and active helpers" {
+    assert download_state_label(.Queued) == "Queued"
+    assert download_state_label(.Downloading) == "Downloading"
+    assert download_state_label(.Paused) == "Paused"
+    assert download_state_label(.Done) == "Downloaded"
+    assert download_state_label(.Cancelled) == "Cancelled"
+    assert download_state_label(.Failed) == "Failed"
+    assert is_download_active(.Queued)
+    assert is_download_active(.Downloading)
+    assert !is_download_active(.Paused)
+    assert !is_download_active(.Done)
+}

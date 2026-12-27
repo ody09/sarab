@@ -7,11 +7,15 @@ test "protocol: commands encode to one trimmed line" {
     assert encode_command(.Next) == "next\n"
     assert encode_command(.Reload) == "reload\n"
     assert encode_command(.Quit) == "quit\n"
+    assert encode_command(.DropCache { id: "AKfsikEXZHM" }) == "uncache AKfsikEXZHM\n"
     assert encode_command(.Set { wallpaper: "scene:dunes" }) == "set scene:dunes\n"
 }
 
 test "protocol: parse_control handles whitespace, trailing lines and junk" {
     assert parse_control("pause\n") == .Some(.Pause)
+    assert parse_control("\u{FEFF}set scene:nebula\n") == .Some(.Set { wallpaper: "scene:nebula" })
+    assert parse_control("uncache AKfsikEXZHM\n") == .Some(.DropCache { id: "AKfsikEXZHM" })
+    assert parse_control("uncache bad") is .None
     assert parse_control("pause   \n") == .Some(.Pause)
     assert parse_control("  resume  \r\nnext\nquit") == .Some(.Resume)
     assert parse_control("\n\n  next") == .Some(.Next)

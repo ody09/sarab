@@ -327,7 +327,7 @@ priv fn load_picture_frames(mut w: Worker) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn resolve_video_file(w: Worker, entry: sarab.Wallpaper) -> Option<str> needs { std.sys.Fs } {
+priv fn resolve_local_video_file(w: Worker, entry: sarab.Wallpaper) -> Option<str> needs { std.sys.Fs } {
     match entry.kind {
         .Video => {
             let v1 = sarab.video_path(w.videos_dir, entry.key)
@@ -340,16 +340,112 @@ priv fn resolve_video_file(w: Worker, entry: sarab.Wallpaper) -> Option<str> nee
             }
             .None
         }
-        .YouTube => {
-            let cached = sarab.youtube_video_path(w.data_dir, entry.key)
-            if path_exists(cached) {
-                .Some(cached)
-            } else {
-                .None
-            }
-        }
         _ => .None,
     }
+}
+
+priv fn first_http_line(raw: view str) -> Option<str> {
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("https://") || ln.starts_with("http://") {
+            return .Some(ln)
+        }
+    }
+    .None
+}
+
+priv fn refresh_youtube_stream(w: Worker, id: view str, now_unix: u64) -> Option<str> needs { HostSarab, std.sys.Fs } {
+    let items = sarab.decode_youtube_list(read_text_or(w.youtube_path, ""))
+    let max_h: u32 = 1440u32
+    for i in 0..items.len() {
+        if items[i].id == id && items[i].max_height > 0u32 {
+            max_h = items[i].max_height
+            break
+        }
+    }
+    let ytdlp_local = sarab.yt_dlp_path(w.data_dir)
+    let exe = if path_exists(ytdlp_local) { ytdlp_local } else { "yt-dlp.exe" }
+    let fmt = sarab.youtube_stream_format_spec(max_h)
+    let watch = sarab.youtube_watch_url(id)
+    let cmd = "\"${exe}\" --no-playlist --no-warnings -g -f \"${fmt}\" \"${watch}\""
+    let cmd_bytes = std.bytes.of_str(cmd)
+    let out = Vec.filled(8192u64, 0u8)
+    let out_view = out.view_of_mut()
+    let got = HostSarab.capture_quiet(cmd_bytes.view_of(), mut out_view)
+    if got <= 0i32 {
+        return .None
+    }
+    let text = match try std.text.from_utf8_slice(out.slice(0u64, got.to_u64()).view_of()) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let .Some(fresh_url) = first_http_line(text) else {
+        return .None
+    }
+    let exp = sarab.parse_url_expire(fresh_url) ?? (now_unix + 18000u64)
+    let updated: Vec<sarab.YouTubeEntry> = []
+    let found = false
+    for y in items {
+        if y.id == id {
+            found = true
+            updated.push(sarab.YouTubeEntry {
+                id: y.id.clone(),
+                title: y.title.clone(),
+                url: y.url.clone(),
+                stream_url: fresh_url.clone(),
+                stream_expires_unix: exp,
+                max_height: y.max_height,
+                width: y.width,
+                height: y.height,
+                fps: y.fps,
+            })
+        } else {
+            updated.push(sarab.YouTubeEntry {
+                id: y.id.clone(),
+                title: y.title.clone(),
+                url: y.url.clone(),
+                stream_url: y.stream_url.clone(),
+                stream_expires_unix: y.stream_expires_unix,
+                max_height: y.max_height,
+                width: y.width,
+                height: y.height,
+                fps: y.fps,
+            })
+        }
+    }
+    if found {
+        let _w = write_atomic_text(w.youtube_path, sarab.encode_youtube_list(updated.view_of()))
+    }
+    .Some(fresh_url)
+}
+
+priv fn open_youtube_video(w: Worker, id: view str) -> bool needs { HostSarab, std.sys.Fs } {
+    let cached = sarab.youtube_video_path(w.data_dir, id)
+    if path_exists(cached) {
+        let b = std.bytes.of_str(cached)
+        if HostSarab.video_open(w.host, b.view_of()) == 1i32 {
+            return true
+        }
+    }
+    let now_unix = HostSarab.unix_time(w.host)
+    let items = sarab.decode_youtube_list(read_text_or(w.youtube_path, ""))
+    for i in 0..items.len() {
+        if items[i].id == id {
+            if sarab.is_stream_usable(items[i].stream_url, items[i].stream_expires_unix, now_unix) {
+                let sb = std.bytes.of_str(items[i].stream_url)
+                if HostSarab.video_open(w.host, sb.view_of()) == 1i32 {
+                    return true
+                }
+            }
+            break
+        }
+    }
+    if refresh_youtube_stream(w, id, now_unix) is .Some(fresh_url) {
+        let fb = std.bytes.of_str(fresh_url)
+        return HostSarab.video_open(w.host, fb.view_of()) == 1i32
+    }
+    false
 }
 
 priv fn fallback_to_default_scene(mut w: Worker) needs { HostSarab } {
@@ -419,12 +515,16 @@ priv fn load_wallpaper_content(mut w: Worker) needs { HostSarab, std.sys.Fs } {
         }
     } else if mut_vid {
         let opened = match vid_entry {
-            .Some(e) => match resolve_video_file(w, e) {
-                .Some(path) => {
-                    let bytes = std.bytes.of_str(path)
-                    HostSarab.video_open(w.host, bytes.view_of()) == 1i32
+            .Some(e) => match e.kind {
+                .Video => match resolve_local_video_file(w, e) {
+                    .Some(path) => {
+                        let bytes = std.bytes.of_str(path)
+                        HostSarab.video_open(w.host, bytes.view_of()) == 1i32
+                    }
+                    .None => false,
                 }
-                .None => false,
+                .YouTube => open_youtube_video(w, e.key)
+                _ => false,
             }
             .None => false,
         }
@@ -618,10 +718,34 @@ priv fn save_status(mut w: Worker, alive: bool) needs { HostSarab, std.sys.Fs, s
 // Commands
 // ---------------------------------------------------------------------------
 
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
 priv fn handle_command(mut w: Worker, move cmd: sarab.Command) needs { HostSarab, std.sys.Fs } {
     match cmd {
         .Set { wallpaper } => {
             apply_wallpaper(mut w, wallpaper)
+        }
+        .DropCache { id } => {
+            let target_wid = "youtube:${id}"
+            let was_current = w.current == target_wid
+            if was_current {
+                HostSarab.video_close(w.host)
+                w.video_active = false
+            }
+            remove_file_quiet(sarab.youtube_video_path(w.data_dir, id))
+            let cache_dir = sarab.youtube_cache_dir(w.data_dir)
+            remove_file_quiet(sarab.join_path(cache_dir, "${id}.part.mp4"))
+            remove_file_quiet(sarab.join_path(cache_dir, "${id}.part.mp4.part"))
+            remove_file_quiet(sarab.join_path(cache_dir, "${id}.part"))
+            if was_current {
+                load_wallpaper_content(mut w)
+            }
+            w.status_now = true
         }
         .Pause => {
             if !w.config.user_paused {
@@ -867,8 +991,23 @@ priv fn write_probe() -> u8 needs { HostSarab, std.sys.Stdio } {
     0u8
 }
 
+priv fn write_thumb(args: Vec<str>) -> u8 needs { HostSarab, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: sarab --thumb <video_path> <out_rgba_path>")
+        return 2u8
+    }
+    let vin = std.bytes.of_str(args[1])
+    let vout = std.bytes.of_str(args[2])
+    if HostSarab.video_thumb(vin.view_of(), vout.view_of(), 256i32, 144i32) == 1i32 {
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("sarab: failed to extract video thumbnail")
+        1u8
+    }
+}
+
 priv fn print_help() needs { std.sys.Stdio } {
-    let text = "Sarab wallpaper worker ${sarab.VERSION}\n\nusage:\n  sarab                       run the wallpaper worker (single instance)\n  sarab --render <scene> <w> <h> <ms> <out.png>   render a scene frame to PNG\n  sarab --probe               print desktop embed diagnostics and exit\n  sarab --version             print the version\n  sarab --help                show this help\n"
+    let text = "Sarab wallpaper worker ${sarab.VERSION}\n\nusage:\n  sarab                       run the wallpaper worker (single instance)\n  sarab --render <scene> <w> <h> <ms> <out.png>   render a scene frame to PNG\n  sarab --thumb <video> <out.rgba>                extract 256x144 RGBA thumbnail\n  sarab --probe               print desktop embed diagnostics and exit\n  sarab --version             print the version\n  sarab --help                show this help\n"
     std.sys.Stdio.write_out(text) ?? ()
 }
 
@@ -883,6 +1022,9 @@ priv fn run_main() -> u8 needs { HostSarab, std.sys.Host, std.sys.Env, std.sys.F
     if args.len() > 0u64 {
         if args[0] == "--render" {
             return write_render(args)
+        }
+        if args[0] == "--thumb" {
+            return write_thumb(args)
         }
         if args[0] == "--probe" {
             return write_probe()

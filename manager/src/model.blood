@@ -8,6 +8,7 @@ pub enum FilterTab {
     Pictures
     Videos
     YouTube
+    Offline
 }
 
 pub const THUMB_W: u32 = 256u32
@@ -16,6 +17,22 @@ pub const THUMB_H: u32 = 144u32
 pub const FPS_CHOICES: [u32; 4] = [15u32, 24u32, 30u32, 60u32]
 pub const YT_HEIGHTS: [u32; 3] = [1080u32, 1440u32, 2160u32]
 
+pub fn contains_str(items: [str], target: view str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn entry_is_offline(e: sarab.Wallpaper, cached_yt_ids: [str]) -> bool {
+    match e.kind {
+        .YouTube => contains_str(cached_yt_ids, e.key)
+        _ => true
+    }
+}
+
 pub fn entry_matches_tab(e: sarab.Wallpaper, tab: FilterTab) -> bool {
     match tab {
         .All => true
@@ -23,33 +40,78 @@ pub fn entry_matches_tab(e: sarab.Wallpaper, tab: FilterTab) -> bool {
         .Pictures => e.kind == .Picture
         .Videos => e.kind == .Video
         .YouTube => e.kind == .YouTube
+        .Offline => true
     }
 }
 
-pub fn filter_entry_indices(entries: [sarab.Wallpaper], tab: FilterTab) -> Vec<u64> {
+pub fn entry_matches_query(e: sarab.Wallpaper, query: view str) -> bool {
+    let q = sarab.lower_ascii(query.trim())
+    if q.len() == 0u64 {
+        return true
+    }
+    sarab.lower_ascii(e.title).contains(q)
+        || sarab.lower_ascii(e.key).contains(q)
+        || sarab.lower_ascii(e.id()).contains(q)
+}
+
+pub fn filter_entries(entries: [sarab.Wallpaper], tab: FilterTab, query: view str, cached_yt_ids: [str]) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..entries.len() {
-        if entry_matches_tab(entries[i], tab) {
+        let e = entries[i]
+        let tab_ok = match tab {
+            .Offline => entry_is_offline(e, cached_yt_ids)
+            _ => entry_matches_tab(e, tab)
+        }
+        if tab_ok && entry_matches_query(e, query) {
             out.push(i)
         }
     }
     out
 }
 
-pub fn count_by_kind(entries: [sarab.Wallpaper]) -> (u64, u64, u64, u64) {
+pub fn count_by_kind_and_offline(entries: [sarab.Wallpaper], cached_yt_ids: [str]) -> (u64, u64, u64, u64, u64) {
     let scenes: u64 = 0u64
     let pics: u64 = 0u64
     let vids: u64 = 0u64
     let yts: u64 = 0u64
+    let off: u64 = 0u64
     for i in 0..entries.len() {
-        match entries[i].kind {
+        let e = entries[i]
+        match e.kind {
             .Scene => scenes += 1u64
             .Picture => pics += 1u64
             .Video => vids += 1u64
             .YouTube => yts += 1u64
         }
+        if entry_is_offline(e, cached_yt_ids) {
+            off += 1u64
+        }
     }
-    (scenes, pics, vids, yts)
+    (scenes, pics, vids, yts, off)
+}
+
+pub fn format_pct(pct_x10: u32) -> str {
+    let clamped = if pct_x10 > 1000u32 { 1000u32 } else { pct_x10 }
+    "${clamped / 10u32}%"
+}
+
+pub fn find_job_index(jobs: [sarab.DownloadJob], id: view str) -> Option<u64> {
+    for i in 0..jobs.len() {
+        if jobs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn count_active_downloads(jobs: [sarab.DownloadJob]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..jobs.len() {
+        if sarab.is_download_active(jobs[i].state) {
+            n += 1u64
+        }
+    }
+    n
 }
 
 pub fn quality_index(q: sarab.Quality) -> u64 {
@@ -99,10 +161,6 @@ pub fn yt_height_at(ix: u64) -> u32 {
     } else {
         1440u32
     }
-}
-
-pub fn youtube_format_spec(max_height: u32) -> str {
-    "bv*[height<=${max_height}][ext=mp4]/bv*[height<=${max_height}]/b[ext=mp4]/b"
 }
 
 /// Format bytes as one-decimal megabytes (MiB), e.g. `"16.4 MB"`.

@@ -1,0 +1,103 @@
+namespace sarab
+
+/// Lifecycle status of a controllable YouTube offline download job.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DownloadState {
+    Queued
+    Downloading
+    Paused
+    Done
+    Cancelled
+    Failed
+}
+
+/// Persistent download progress & process state stored in `yt_downloads.json`.
+@derive(Eq, Show, std.Json)
+pub struct DownloadJob {
+    pub id: str = ""
+    pub title: str = ""
+    pub max_height: u32 = 1440u32
+    pub state: DownloadState = .Queued
+    pub pid: u64 = 0u64
+    pub pct_x10: u32 = 0u32
+    pub downloaded_str: str = ""
+    pub total_str: str = ""
+    pub speed_str: str = ""
+    pub eta_str: str = ""
+    pub error: str = ""
+    pub updated_unix: u64 = 0u64
+}
+
+@derive(std.Json)
+struct DownloadStore {
+    pub items: Vec<DownloadJob> = []
+}
+
+pub fn is_download_active(s: DownloadState) -> bool {
+    match s {
+        .Queued | .Downloading => true
+        _ => false
+    }
+}
+
+pub fn download_state_label(s: DownloadState) -> str {
+    match s {
+        .Queued => "Queued"
+        .Downloading => "Downloading"
+        .Paused => "Paused"
+        .Done => "Downloaded"
+        .Cancelled => "Cancelled"
+        .Failed => "Failed"
+    }
+}
+
+pub fn clone_download_job(j: DownloadJob) -> DownloadJob {
+    DownloadJob {
+        id: j.id.clone(),
+        title: j.title.clone(),
+        max_height: j.max_height,
+        state: j.state,
+        pid: j.pid,
+        pct_x10: j.pct_x10,
+        downloaded_str: j.downloaded_str.clone(),
+        total_str: j.total_str.clone(),
+        speed_str: j.speed_str.clone(),
+        eta_str: j.eta_str.clone(),
+        error: j.error.clone(),
+        updated_unix: j.updated_unix,
+    }
+}
+
+pub fn decode_downloads(text: view str) -> Vec<DownloadJob> {
+    let parsed = try { std.json.decode<DownloadStore>(text)? } catch { std.json.Bad { .. } => return [] }
+    let clean: Vec<DownloadJob> = []
+    for item in parsed.items {
+        if is_youtube_id(item.id) {
+            clean.push(DownloadJob {
+                id: item.id.clone(),
+                title: if item.title.len() > 0u64 { item.title.clone() } else { item.id.clone() },
+                max_height: if item.max_height > 0u32 { item.max_height } else { 1440u32 },
+                state: item.state,
+                pid: item.pid,
+                pct_x10: if item.pct_x10 <= 1000u32 { item.pct_x10 } else { 1000u32 },
+                downloaded_str: item.downloaded_str.clone(),
+                total_str: item.total_str.clone(),
+                speed_str: item.speed_str.clone(),
+                eta_str: item.eta_str.clone(),
+                error: item.error.clone(),
+                updated_unix: item.updated_unix,
+            })
+        }
+    }
+    clean
+}
+
+pub fn encode_downloads(items: [DownloadJob]) -> str {
+    let copy: Vec<DownloadJob> = []
+    for i in 0..items.len() {
+        copy.push(clone_download_job(items[i]))
+    }
+    let store = DownloadStore { items: copy }
+    let raw = std.json.encode(store)
+    std.json.format_pretty(raw) ?? raw
+}

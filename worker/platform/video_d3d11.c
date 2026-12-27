@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 // ---------------------------------------------------------------------------
 // Pure C23 DirectComposition COM vtables (exact x86_64-pc-windows-msvc layout)
@@ -112,6 +113,7 @@ struct SarabVideo {
     UINT dxgi_token;
     IMFDXGIDeviceManager *dxgi_mgr;
     IMFSourceReader *reader;
+    wchar_t *last_wurl;
 
     uint32_t vid_w;
     uint32_t vid_h;
@@ -206,7 +208,7 @@ static void release_upload_tex(SarabVideo *v) {
     v->upload_fmt = DXGI_FORMAT_UNKNOWN;
 }
 
-static void close_reader(SarabVideo *v) {
+static void close_reader_only(SarabVideo *v) {
     if (!v) return;
     if (v->reader) {
         IMFSourceReader_Release(v->reader);
@@ -222,6 +224,15 @@ static void close_reader(SarabVideo *v) {
     v->is_nv12 = 0;
     v->active = 0;
     v->has_first_frame = 0;
+}
+
+static void close_reader(SarabVideo *v) {
+    if (!v) return;
+    close_reader_only(v);
+    if (v->last_wurl) {
+        free(v->last_wurl);
+        v->last_wurl = NULL;
+    }
 }
 
 void sarab_video_on_monitors_rebuilt(SarabHost *h) {
@@ -487,26 +498,9 @@ static int configure_reader_type(SarabVideo *v, const GUID *subtype, int is_nv12
     return (v->vid_w > 0 && v->vid_h > 0) ? 1 : 0;
 }
 
-__declspec(dllexport) int32_t sarab_video_open(int64_t handle, const uint8_t *path_utf8, uint64_t path_len) {
-    SarabHost *h = (SarabHost *)(intptr_t)handle;
-    if (!h || !path_utf8 || path_len == 0) return 0;
-    if (!h->video_mode) {
-        h->video_mode = 1;
-        sarab_host_reembed((int64_t)(intptr_t)h);
-    }
-    if (!sarab_host_ensure_embed(h)) return 0;
-
-    SarabVideo *v = ensure_device(h);
-    if (!v) return 0;
-    close_reader(v);
+static int open_reader_wurl(SarabVideo *v, const wchar_t *wpath) {
+    close_reader_only(v);
     release_all_targets(v);
-
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, NULL, 0);
-    if (wlen <= 0) return 0;
-    wchar_t *wpath = (wchar_t *)calloc((size_t)wlen + 1u, sizeof(wchar_t));
-    if (!wpath) return 0;
-    MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, wpath, wlen);
-    wpath[wlen] = 0;
 
     IMFAttributes *attrs = NULL;
     MFCreateAttributes(&attrs, 4);
@@ -518,20 +512,42 @@ __declspec(dllexport) int32_t sarab_video_open(int64_t handle, const uint8_t *pa
 
     HRESULT hr = MFCreateSourceReaderFromURL(wpath, attrs, &v->reader);
     if (attrs) IMFAttributes_Release(attrs);
-    free(wpath);
     if (FAILED(hr) || !v->reader) {
-        close_reader(v);
+        close_reader_only(v);
         return 0;
     }
 
     // Prefer NV12 native hardware decoder output; fall back to RGB32 if needed.
     if (!configure_reader_type(v, &MFVideoFormat_NV12, 1) &&
         !configure_reader_type(v, &MFVideoFormat_RGB32, 0)) {
-        close_reader(v);
+        close_reader_only(v);
         return 0;
     }
 
     v->active = 1;
+    return 1;
+}
+
+__declspec(dllexport) int32_t sarab_video_open(int64_t handle, const uint8_t *path_utf8, uint64_t path_len) {
+    SarabHost *h = (SarabHost *)(intptr_t)handle;
+    if (!h || !path_utf8 || path_len == 0) return 0;
+
+    SarabVideo *v = ensure_device(h);
+    if (!v) return 0;
+    close_reader(v);
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, NULL, 0);
+    if (wlen <= 0) return 0;
+    wchar_t *wpath = (wchar_t *)calloc((size_t)wlen + 1u, sizeof(wchar_t));
+    if (!wpath) return 0;
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, wpath, wlen);
+    wpath[wlen] = 0;
+
+    if (!open_reader_wurl(v, wpath)) {
+        free(wpath);
+        return 0;
+    }
+    v->last_wurl = wpath;
     return 1;
 }
 
@@ -583,7 +599,11 @@ static ID3D11Texture2D *ensure_upload_texture(SarabVideo *v, uint32_t w, uint32_
 }
 
 static int blit_texture_to_monitors(SarabHost *h, SarabVideo *v, ID3D11Texture2D *src_tex, UINT sub_idx) {
-    if (h->mon_count <= 0) return 0;
+    if (!h->video_mode) {
+        h->video_mode = 1;
+        sarab_host_reembed((int64_t)(intptr_t)h);
+    }
+    if (!sarab_host_ensure_embed(h) || h->mon_count <= 0) return 0;
 
     int max_w = 1, max_h = 1;
     for (int i = 0; i < h->mon_count; i++) {
@@ -739,7 +759,11 @@ __declspec(dllexport) int64_t sarab_video_step(int64_t handle) {
         pos.hVal.QuadPart = 0;
         hr = IMFSourceReader_SetCurrentPosition(v->reader, &GUID_NULL, &pos);
         PropVariantClear(&pos);
-        if (FAILED(hr)) return -1;
+        if (FAILED(hr)) {
+            if (!v->last_wurl || !open_reader_wurl(v, v->last_wurl)) {
+                return -1;
+            }
+        }
         flags = 0;
         hr = IMFSourceReader_ReadSample(
             v->reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &stream, &flags, &ts, &sample);
@@ -804,4 +828,177 @@ __declspec(dllexport) int64_t sarab_video_step(int64_t handle) {
         ? (int64_t)(((t1.QuadPart - t0.QuadPart) * 1000000LL) / v->qpc_freq.QuadPart)
         : 0LL;
     return us >= 0 ? us : 0;
+}
+
+static wchar_t *utf8_to_wide_dup(const uint8_t *s, uint64_t n) {
+    if (!s || n == 0) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)n, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t *w = (wchar_t *)calloc((size_t)wlen + 1u, sizeof(wchar_t));
+    if (!w) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)n, w, wlen);
+    w[wlen] = 0;
+    return w;
+}
+
+__declspec(dllexport) int32_t sarab_video_thumb(
+    const uint8_t *video_utf8, uint64_t video_len,
+    const uint8_t *out_utf8, uint64_t out_len,
+    int32_t dst_w, int32_t dst_h) {
+    if (!video_utf8 || video_len == 0 || !out_utf8 || out_len == 0 || dst_w <= 0 || dst_h <= 0) {
+        return 0;
+    }
+    wchar_t *wvid = utf8_to_wide_dup(video_utf8, video_len);
+    wchar_t *wout = utf8_to_wide_dup(out_utf8, out_len);
+    if (!wvid || !wout) {
+        free(wvid);
+        free(wout);
+        return 0;
+    }
+
+    int com_init = 0, mf_init = 0;
+    HRESULT chr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(chr)) com_init = 1;
+    if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) mf_init = 1;
+
+    int ok = 0;
+    IMFSourceReader *reader = NULL;
+    IMFAttributes *attrs = NULL;
+    if (mf_init) {
+        MFCreateAttributes(&attrs, 2);
+        if (attrs) {
+            IMFAttributes_SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+            IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        }
+        HRESULT hr = MFCreateSourceReaderFromURL(wvid, attrs, &reader);
+        if (attrs) IMFAttributes_Release(attrs);
+        if (SUCCEEDED(hr) && reader) {
+            IMFMediaType *req = NULL;
+            if (SUCCEEDED(MFCreateMediaType(&req)) && req) {
+                IMFMediaType_SetGUID(req, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+                IMFMediaType_SetGUID(req, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+                hr = IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, req);
+                IMFMediaType_Release(req);
+            }
+            if (SUCCEEDED(hr)) {
+                PROPVARIANT pos;
+                PropVariantInit(&pos);
+                pos.vt = VT_I8;
+                pos.hVal.QuadPart = 10000000LL; // ~1.0s to skip black intro fades when seekable
+                IMFSourceReader_SetCurrentPosition(reader, &GUID_NULL, &pos);
+                PropVariantClear(&pos);
+
+                IMFMediaType *cur = NULL;
+                uint32_t sw = 0, sh = 0;
+                int32_t stride = 0;
+                if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur) {
+                    UINT64 sz = 0;
+                    if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_SIZE, &sz))) {
+                        sw = (uint32_t)(sz >> 32);
+                        sh = (uint32_t)(sz & 0xFFFFFFFFu);
+                    }
+                    UINT32 def_stride = 0;
+                    if (SUCCEEDED(IMFMediaType_GetUINT32(cur, &MF_MT_DEFAULT_STRIDE, &def_stride))) {
+                        stride = (int32_t)def_stride;
+                    }
+                    IMFMediaType_Release(cur);
+                }
+                if (stride == 0 && sw > 0) stride = (int32_t)(sw * 4u);
+
+                IMFSample *sample = NULL;
+                for (int tries = 0; tries < 6; tries++) {
+                    DWORD st = 0, fl = 0;
+                    LONGLONG ts = 0;
+                    IMFSample *cand = NULL;
+                    HRESULT rhr = IMFSourceReader_ReadSample(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &st, &fl, &ts, &cand);
+                    if (FAILED(rhr) || (fl & MF_SOURCE_READERF_ENDOFSTREAM)) {
+                        if (cand) IMFSample_Release(cand);
+                        break;
+                    }
+                    if (cand) {
+                        if (sample) IMFSample_Release(sample);
+                        sample = cand;
+                        if (tries >= 2) break;
+                    }
+                }
+                if (sample && sw > 0 && sh > 0) {
+                    IMFMediaBuffer *buf = NULL;
+                    if (SUCCEEDED(IMFSample_GetBufferByIndex(sample, 0, &buf)) && buf) {
+                        BYTE *px = NULL;
+                        DWORD max_l = 0, cur_l = 0;
+                        if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &px, &max_l, &cur_l)) && px && cur_l >= (DWORD)(sw * 4u)) {
+                            int abs_stride = stride < 0 ? -stride : stride;
+                            BYTE *base = stride < 0 ? (px + (size_t)(sh - 1u) * (size_t)abs_stride) : px;
+                            int row_step = stride;
+
+                            // Aspect-preserving center-crop from sw x sh -> dst_w x dst_h.
+                            int64_t vw = (int64_t)sw, vh = (int64_t)sh;
+                            int64_t dw = (int64_t)dst_w, dh = (int64_t)dst_h;
+                            int64_t crop_x = 0, crop_y = 0, crop_w = vw, crop_h = vh;
+                            if (vw * dh > dw * vh && dh > 0) {
+                                crop_w = (vh * dw) / dh;
+                                if (crop_w > 0 && crop_w <= vw) crop_x = (vw - crop_w) / 2;
+                                else crop_w = vw;
+                            } else if (dw > 0) {
+                                crop_h = (vw * dh) / dw;
+                                if (crop_h > 0 && crop_h <= vh) crop_y = (vh - crop_h) / 2;
+                                else crop_h = vh;
+                            }
+
+                            size_t out_bytes = (size_t)dst_w * (size_t)dst_h * 4u;
+                            uint8_t *rgba = (uint8_t *)malloc(out_bytes);
+                            if (rgba) {
+                                for (int y = 0; y < dst_h; y++) {
+                                    int sy = (int)(crop_y + ((int64_t)y * crop_h + crop_h / 2 / dst_h) / dh);
+                                    if (sy < 0) sy = 0;
+                                    if ((uint32_t)sy >= sh) sy = (int)sh - 1;
+                                    const BYTE *src_row = base + (ptrdiff_t)sy * (ptrdiff_t)row_step;
+                                    for (int x = 0; x < dst_w; x++) {
+                                        int sx = (int)(crop_x + ((int64_t)x * crop_w) / dw);
+                                        if (sx < 0) sx = 0;
+                                        if ((uint32_t)sx >= sw) sx = (int)sw - 1;
+                                        const BYTE *p = src_row + (size_t)sx * 4u;
+                                        size_t o = ((size_t)y * (size_t)dst_w + (size_t)x) * 4u;
+                                        rgba[o + 0] = p[2];
+                                        rgba[o + 1] = p[1];
+                                        rgba[o + 2] = p[0];
+                                        rgba[o + 3] = 255u;
+                                    }
+                                }
+                                size_t wout_len = wcslen(wout);
+                                wchar_t *wtmp = (wchar_t *)calloc(wout_len + 8u, sizeof(wchar_t));
+                                if (wtmp) {
+                                    swprintf(wtmp, wout_len + 8u, L"%ls.tmp", wout);
+                                    HANDLE hf = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                                    if (hf != INVALID_HANDLE_VALUE) {
+                                        DWORD written = 0;
+                                        if (WriteFile(hf, rgba, (DWORD)out_bytes, &written, NULL) && written == (DWORD)out_bytes) {
+                                            CloseHandle(hf);
+                                            if (MoveFileExW(wtmp, wout, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                                                ok = 1;
+                                            }
+                                        } else {
+                                            CloseHandle(hf);
+                                        }
+                                        if (!ok) DeleteFileW(wtmp);
+                                    }
+                                    free(wtmp);
+                                }
+                                free(rgba);
+                            }
+                        }
+                        IMFMediaBuffer_Unlock(buf);
+                        IMFMediaBuffer_Release(buf);
+                    }
+                    IMFSample_Release(sample);
+                }
+            }
+            IMFSourceReader_Release(reader);
+        }
+    }
+    if (mf_init) MFShutdown();
+    if (com_init) CoUninitialize();
+    free(wvid);
+    free(wout);
+    return ok ? 1 : 0;
 }

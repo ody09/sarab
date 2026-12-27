@@ -10,6 +10,7 @@ pub const PAUSE_LOCKED: u32 = 8u32
 @derive(Eq, Show)
 pub enum Command {
     Set { wallpaper: str }
+    DropCache { id: str }
     Pause
     Resume
     Next
@@ -20,6 +21,7 @@ pub enum Command {
 pub fn encode_command(cmd: Command) -> str {
     match cmd {
         .Set { wallpaper } => "set ${wallpaper}\n"
+        .DropCache { id } => "uncache ${id}\n"
         .Pause => "pause\n"
         .Resume => "resume\n"
         .Next => "next\n"
@@ -35,7 +37,11 @@ priv fn is_space_byte(c: u8) -> bool {
 /// Parse the first non-empty line of a control file. Unknown or malformed commands yield `None`.
 pub fn parse_control(text: str) -> Option<Command> {
     let n = text.len()
-    let start: u64 = 0u64
+    let start: u64 = if n >= 3u64 && text.byte(0u64) == 239u8 && text.byte(1u64) == 187u8 && text.byte(2u64) == 191u8 {
+        3u64
+    } else {
+        0u64
+    }
     while start < n && is_space_byte(text.byte(start)) {
         start += 1u64
     }
@@ -72,6 +78,16 @@ pub fn parse_control(text: str) -> Option<Command> {
             return .None
         }
         return .Some(.Set { wallpaper: rest })
+    }
+    if verb == "uncache" {
+        if gap < 0i64 {
+            return .None
+        }
+        let rest: str = line[gap.to_u64()..].trim()
+        if !is_youtube_id(rest) {
+            return .None
+        }
+        return .Some(.DropCache { id: rest })
     }
     if !bare {
         return .None

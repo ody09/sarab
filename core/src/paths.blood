@@ -5,6 +5,7 @@ pub const CONFIG_FILE: str = "config.json"
 pub const STATUS_FILE: str = "status.json"
 pub const CONTROL_FILE: str = "control.txt"
 pub const YOUTUBE_FILE: str = "youtube.json"
+pub const DOWNLOADS_FILE: str = "yt_downloads.json"
 
 /// Directory holding Sarab settings, status, cache and control files.
 pub fn data_dir(local_app_data: view str) -> str {
@@ -41,6 +42,33 @@ pub fn youtube_video_path(data: view str, id: view str) -> str {
 
 pub fn youtube_thumb_path(data: view str, id: view str) -> str {
     join_path(youtube_cache_dir(data), "${id}.jpg")
+}
+
+/// Folder caching local video thumbnails (`256x144` raw RGBA) under `%LOCALAPPDATA%\Sarab\cache\thumbs`.
+pub fn thumbs_cache_dir(data: view str) -> str {
+    join_path(join_path(data, "cache"), "thumbs")
+}
+
+priv fn thumb_leaf_name(file_name: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(file_name.len() + 5u64)
+    for i in 0..file_name.len() {
+        let b = file_name.byte(i)
+        if b == 32u8 || b == 92u8 || b == 47u8 || b == 58u8 {
+            out.push_byte(95u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str(".rgba")
+    out.to_str() ?? "thumb.rgba"
+}
+
+pub fn video_thumb_path(data: view str, file_name: view str) -> str {
+    join_path(thumbs_cache_dir(data), thumb_leaf_name(file_name))
+}
+
+pub fn youtube_stream_job_file(data: view str) -> str {
+    join_path(data, "yt_stream_job.txt")
 }
 
 /// Join a directory and a leaf with a backslash, tolerating a trailing separator on `base`.

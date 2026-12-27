@@ -6,6 +6,9 @@ pub struct YouTubeEntry {
     pub id: str = ""
     pub title: str = ""
     pub url: str = ""
+    pub stream_url: str = ""
+    pub stream_expires_unix: u64 = 0u64
+    pub max_height: u32 = 1440u32
     pub width: u32 = 0u32
     pub height: u32 = 0u32
     pub fps: u32 = 0u32
@@ -102,6 +105,46 @@ pub fn youtube_watch_url(id: view str) -> str {
     "https://www.youtube.com/watch?v=${id}"
 }
 
+pub fn youtube_stream_format_spec(max_height: u32) -> str {
+    let h = if max_height > 0u32 { max_height } else { 1440u32 }
+    "bv*[height<=${h}][ext=mp4]/bv*[height<=${h}]/b[ext=mp4]/b"
+}
+
+/// Extract the Unix `expire=<seconds>` timestamp from a signed media stream URL when present.
+pub fn parse_url_expire(url: view str) -> Option<u64> {
+    let pos = if find_substr(url, "?expire=") is .Some(p) {
+        p + 8u64
+    } else if find_substr(url, "&expire=") is .Some(p) {
+        p + 8u64
+    } else {
+        return .None
+    }
+    let end = pos
+    while end < url.len() {
+        let b = url.byte(end)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        end += 1u64
+    }
+    if end == pos {
+        return .None
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(url[pos..end])
+    parsed
+}
+
+/// True when `url` is non-empty and not within 120 seconds of `expires_unix` (0 = unknown expiry).
+pub fn is_stream_usable(url: view str, expires_unix: u64, now_unix: u64) -> bool {
+    if url.len() == 0u64 {
+        return false
+    }
+    if expires_unix == 0u64 {
+        return true
+    }
+    now_unix + 120u64 < expires_unix
+}
+
 pub fn decode_youtube_list(text: view str) -> Vec<YouTubeEntry> {
     let parsed = try { std.json.decode<YouTubeStore>(text)? } catch { std.json.Bad { .. } => return [] }
     let clean: Vec<YouTubeEntry> = []
@@ -109,10 +152,14 @@ pub fn decode_youtube_list(text: view str) -> Vec<YouTubeEntry> {
         if is_youtube_id(item.id) {
             let title = if item.title.len() > 0u64 { item.title.clone() } else { item.id.clone() }
             let url = if item.url.len() > 0u64 { item.url.clone() } else { youtube_watch_url(item.id) }
+            let max_h = if item.max_height > 0u32 { item.max_height } else { 1440u32 }
             clean.push(YouTubeEntry {
                 id: item.id.clone(),
                 title,
                 url,
+                stream_url: item.stream_url.clone(),
+                stream_expires_unix: item.stream_expires_unix,
+                max_height: max_h,
                 width: item.width,
                 height: item.height,
                 fps: item.fps,
@@ -130,6 +177,9 @@ pub fn encode_youtube_list(items: [YouTubeEntry]) -> str {
             id: e.id.clone(),
             title: e.title.clone(),
             url: e.url.clone(),
+            stream_url: e.stream_url.clone(),
+            stream_expires_unix: e.stream_expires_unix,
+            max_height: if e.max_height > 0u32 { e.max_height } else { 1440u32 },
             width: e.width,
             height: e.height,
             fps: e.fps,

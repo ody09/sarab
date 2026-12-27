@@ -1184,3 +1184,96 @@ __declspec(dllexport) int32_t sarab_host_probe_info(int64_t handle, uint8_t *buf
     buf[n] = 0;
     return (int32_t)n;
 }
+
+// Run a console command quietly (no flashing window) with a 15s cap and capture stdout.
+__declspec(dllexport) int32_t sarab_capture_quiet(
+    const uint8_t *cmd_utf8, uint64_t cmd_len,
+    uint8_t *out_buf, uint64_t out_cap) {
+    if (!cmd_utf8 || cmd_len == 0 || !out_buf || out_cap == 0) {
+        return -1;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)cmd_utf8, (int)cmd_len, NULL, 0);
+    if (wlen <= 0) {
+        return -1;
+    }
+    wchar_t *wcmd = (wchar_t *)calloc((size_t)wlen + 1u, sizeof(wchar_t));
+    if (!wcmd) {
+        return -1;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)cmd_utf8, (int)cmd_len, wcmd, wlen);
+    wcmd[wlen] = 0;
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        free(wcmd);
+        return -1;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    free(wcmd);
+    if (!ok) {
+        CloseHandle(rd);
+        return -1;
+    }
+
+    uint64_t total = 0;
+    ULONGLONG start_ms = GetTickCount64();
+    for (;;) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD to_read = (avail < (DWORD)(out_cap - total)) ? avail : (DWORD)(out_cap - total);
+            if (to_read == 0) {
+                BYTE drain[256];
+                DWORD got = 0;
+                if (!ReadFile(rd, drain, sizeof(drain), &got, NULL) || got == 0) break;
+            } else {
+                DWORD got = 0;
+                if (!ReadFile(rd, out_buf + total, to_read, &got, NULL) || got == 0) break;
+                total += (uint64_t)got;
+            }
+            continue;
+        }
+        DWORD wait = WaitForSingleObject(pi.hProcess, 40);
+        if (wait == WAIT_OBJECT_0) {
+            DWORD got = 0;
+            while (total < out_cap && ReadFile(rd, out_buf + total, (DWORD)(out_cap - total), &got, NULL) && got > 0) {
+                total += (uint64_t)got;
+            }
+            break;
+        }
+        if (GetTickCount64() - start_ms > 15000ULL) {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(rd);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return -1;
+        }
+    }
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(rd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (exit_code != 0) {
+        return -1;
+    }
+    return (int32_t)total;
+}

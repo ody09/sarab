@@ -2,6 +2,21 @@
 
 All notable changes to **Sarab** are documented in this file.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+- **Direct YouTube Live Streaming (Zero-Download Default)**:
+  - Resolving a YouTube URL now saves metadata + stream URL (`stream_url`, `stream_expires_unix`, `max_height`) into `youtube.json` and streams directly over HTTPS via Windows Media Foundation + D3D11 DirectComposition in ~1–2 seconds with no local video download required.
+  - Worker automatically detects expired stream URLs (and non-seekable loop reconnects in `video_d3d11.c`), refreshing them seamlessly via `yt-dlp -g`.
+  - Deferred `video_mode` window switch in `video_d3d11.c` until the first frame is ready, eliminating black flash while buffering streams.
+- **Full Download Lifecycle Control (`core/src/downloads.blood`, `manager/src/main.blood`)**:
+  - Independent **Download / Save Offline** action alongside **Stream Live**, with live transfer progress (`%`, size, speed, ETA) persisted in `yt_downloads.json`.
+  - **Pause** stops `yt-dlp` PID while keeping `.part` files for instant **Resume** (`--continue`); **Cancel** stops PID and cleans `.part*` files.
+  - **Delete MP4 (Keep Stream)** uses atomic `uncache <id>` (`Command.DropCache`) so `sarab.exe` releases any open file handle immediately and continues streaming live.
+- **Studio Nocturne UI/UX Overhaul & Local Video Thumbnails**:
+  - New `sarab --thumb <video> <out.rgba>` extractor generates real `256x144` RGBA frame previews for local videos asynchronously.
+  - Redesigned `Sarab Manager` with topbar live search, `Offline` filter tab, inline transfer progress strip, slide-out Downloads Drawer overlay, `ui.TextTrim.Cap` single-line titles, centered card thumbnails, and 2x2 engine telemetry cards.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

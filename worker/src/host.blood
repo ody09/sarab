@@ -26,6 +26,8 @@ extern service HostSarab {
     fn video_close(h: u64) = "sarab_video_close"
     fn video_step(h: u64) -> i64 = "sarab_video_step"
     fn video_info(h: u64, @ptr mut out: [i32]) -> i32 = "sarab_video_info"
+    fn video_thumb(video_path: [u8], out_path: [u8], w: i32, height: i32) -> i32 = "sarab_video_thumb"
+    fn capture_quiet(cmd: [u8], mut out: [u8]) -> i32 = "sarab_capture_quiet"
 }
 
 /// Event bits returned by `HostSarab.poll`.

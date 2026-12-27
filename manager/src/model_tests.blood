@@ -1,23 +1,51 @@
 /// Unit tests for Sarab manager pure helpers.
 namespace sarab.manager
 
-test "manager: filter_entry_indices and count_by_kind" {
+test "manager: filter_entries and count_by_kind_and_offline" {
     let yt = [sarab.YouTubeEntry { id: "LXb3EKWsInQ", title: "Costa Rica 2K", url: "https://www.youtube.com/watch?v=LXb3EKWsInQ", width: 2560u32, height: 1440u32, fps: 60u32 }]
     let lib = sarab.Library.from_media(["alpha.png", "beta.jpg"], ["loop.mp4"], yt)
     let entries = lib.entries()
-    let (sc, pic, vid, ytc) = count_by_kind(entries.view_of())
-    assert sc == 3u64 && pic == 2u64 && vid == 1u64 && ytc == 1u64
-    let all = filter_entry_indices(entries.view_of(), .All)
+    let (sc, pic, vid, ytc, off) = count_by_kind_and_offline(entries.view_of(), [])
+    assert sc == 3u64 && pic == 2u64 && vid == 1u64 && ytc == 1u64 && off == 6u64
+    let all = filter_entries(entries.view_of(), .All, "", [])
     assert all.len() == 7u64
-    let scenes = filter_entry_indices(entries.view_of(), .Scenes)
+    let scenes = filter_entries(entries.view_of(), .Scenes, "", [])
     assert scenes.len() == 3u64
-    let pics = filter_entry_indices(entries.view_of(), .Pictures)
+    let pics = filter_entries(entries.view_of(), .Pictures, "", [])
     assert pics.len() == 2u64
     assert entries[pics[0]].id() == "picture:alpha.png"
-    let vids = filter_entry_indices(entries.view_of(), .Videos)
+    let vids = filter_entries(entries.view_of(), .Videos, "", [])
     assert vids.len() == 1u64 && entries[vids[0]].id() == "video:loop.mp4"
-    let yts = filter_entry_indices(entries.view_of(), .YouTube)
+    let yts = filter_entries(entries.view_of(), .YouTube, "", [])
     assert yts.len() == 1u64 && entries[yts[0]].id() == "youtube:LXb3EKWsInQ"
+}
+
+test "manager: offline filter, search query, and job metrics" {
+    let yt = [
+        sarab.YouTubeEntry { id: "LXb3EKWsInQ", title: "Costa Rica 2K", url: "https://www.youtube.com/watch?v=LXb3EKWsInQ", width: 2560u32, height: 1440u32, fps: 60u32 },
+        sarab.YouTubeEntry { id: "AKfsikEXZHM", title: "Galaxy Eye Anime", url: "https://www.youtube.com/watch?v=AKfsikEXZHM", width: 2560u32, height: 1440u32, fps: 60u32 },
+    ]
+    let lib = sarab.Library.from_media(["alpha.png"], ["loop.mp4"], yt)
+    let entries = lib.entries()
+    let cached = ["AKfsikEXZHM"]
+    let (sc, pic, vid, ytc, off) = count_by_kind_and_offline(entries.view_of(), cached)
+    assert sc == 3u64 && pic == 1u64 && vid == 1u64 && ytc == 2u64 && off == 6u64
+    let off_ix = filter_entries(entries.view_of(), .Offline, "", cached)
+    assert off_ix.len() == 6u64
+    let search_ix = filter_entries(entries.view_of(), .All, "galaxy", [])
+    assert search_ix.len() == 1u64 && entries[search_ix[0]].key == "AKfsikEXZHM"
+    let no_stream = filter_entries(entries.view_of(), .Offline, "costa", cached)
+    assert no_stream.len() == 0u64
+    assert format_pct(0u32) == "0%"
+    assert format_pct(624u32) == "62%"
+    assert format_pct(1000u32) == "100%"
+    let jobs = [
+        sarab.DownloadJob { id: "AKfsikEXZHM", state: .Downloading, pct_x10: 500u32 },
+        sarab.DownloadJob { id: "LXb3EKWsInQ", state: .Paused, pct_x10: 250u32 },
+    ]
+    assert find_job_index(jobs, "LXb3EKWsInQ") == .Some(1u64)
+    assert find_job_index(jobs, "missing0000") is .None
+    assert count_active_downloads(jobs) == 1u64
 }
 
 test "manager: quality, fps, and youtube height mapping" {
@@ -34,7 +62,7 @@ test "manager: quality, fps, and youtube height mapping" {
     assert fps_index(29u32) == 2u64
     assert fps_at(0u64) == 15u32 && fps_at(3u64) == 60u32
     assert yt_height_at(0u64) == 1080u32 && yt_height_at(1u64) == 1440u32 && yt_height_at(2u64) == 2160u32
-    assert youtube_format_spec(1440u32).contains("height<=1440")
+    assert sarab.youtube_stream_format_spec(1440u32).contains("height<=1440")
 }
 
 test "manager: formatting helpers" {

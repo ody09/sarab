@@ -1,9 +1,10 @@
-/// Sarab desktop manager: native Blood GUI to browse scenes, pictures, local videos, and YouTube wallpapers.
+/// Sarab desktop manager: native Blood studio UI for live YouTube streaming, controllable downloads, scenes, pictures, and local videos.
 namespace sarab.manager
 
-priv const POLL_MS: i64 = 350i64
-priv const SCAN_MS: i64 = 3000i64
+priv const POLL_MS: i64 = 300i64
+priv const SCAN_MS: i64 = 2500i64
 priv const MAX_PICTURE_BYTES: u64 = 80_000_000u64
+priv const VIDEO_THUMB_BYTES: u64 = 147_456u64 // 256 * 144 * 4 RGBA
 
 struct ThumbSlot {
     id: str
@@ -16,26 +17,35 @@ struct AppState {
     data_dir: str
     pictures_dir: str
     videos_dir: str
+    thumbs_dir: str
     config_path: str
     selection_path: str
     status_path: str
     control_path: str
     youtube_path: str
-    yt_job_path: str
-    yt_script_path: str
+    downloads_path: str
+    yt_stream_job_path: str
+    yt_stream_script_path: str
+    yt_dl_script_path: str
     config: sarab.Config
     library: sarab.Library
     entries: Vec<sarab.Wallpaper>
+    cached_yt_ids: Vec<str>
+    downloads: Vec<sarab.DownloadJob>
     thumbs: Vec<ThumbSlot>
+    thumb_pending: Vec<str>
     thumbs_dirty: bool
     selected_id: str
     active_tab: FilterTab
-    status: sarab.Status
-    worker_online: bool
+    search_field: ui.TextField
     yt_field: ui.TextField
     yt_height_ix: u64
-    yt_busy: bool
+    yt_resolving: bool
+    show_downloads: bool
+    status: sarab.Status
+    worker_online: bool
     notice: str
+    notice_is_err: bool
     last_scan_ns: u64
 }
 
@@ -43,6 +53,8 @@ enum Msg {
     Poll
     Rescan
     SwitchTab { tab: FilterTab }
+    SearchEdit { change: ui.FieldChange }
+    ClearSearch
     SelectEntry { index: u64 }
     ApplySelected
     NextWallpaper
@@ -51,8 +63,18 @@ enum Msg {
     SetFps { ix: u64 }
     SetYtHeight { ix: u64 }
     YtEdit { change: ui.FieldChange }
-    AddYouTube
-    RemoveYouTube
+    StreamYouTube
+    QueueDownloadFromBar
+    DownloadYouTube { id: str }
+    RefreshYouTubeStream { id: str }
+    PauseDownload { id: str }
+    ResumeDownload { id: str }
+    CancelDownload { id: str }
+    DismissDownload { id: str }
+    DeleteOfflineCopy { id: str }
+    RemoveYouTube { id: str }
+    ToggleDownloadsDrawer
+    CloseDownloadsDrawer
     TogglePauseFullscreen
     TogglePauseBattery
     ToggleWorker
@@ -62,19 +84,25 @@ enum Msg {
 }
 
 // ---------------------------------------------------------------------------
-// Palette (Deep Nocturne Slate + Glacial Teal + Twilight Amber)
+// Palette — Studio Nocturne (Obsidian + Phosphor Teal + Warm Amber + Rose)
 // ---------------------------------------------------------------------------
 
-priv fn col_canvas() -> ui.Color { ui.Color.from_rgb(0x0b0f14u32, 1.0) }
-priv fn col_surface() -> ui.Color { ui.Color.from_rgb(0x131922u32, 1.0) }
-priv fn col_surface_hover() -> ui.Color { ui.Color.from_rgb(0x19212du32, 1.0) }
-priv fn col_well() -> ui.Color { ui.Color.from_rgb(0x0e131au32, 1.0) }
-priv fn col_border() -> ui.Color { ui.Color.from_rgb(0x232c3bu32, 1.0) }
-priv fn col_text() -> ui.Color { ui.Color.from_rgb(0xe6edf5u32, 1.0) }
-priv fn col_muted() -> ui.Color { ui.Color.from_rgb(0x8d99aau32, 1.0) }
-priv fn col_faint() -> ui.Color { ui.Color.from_rgb(0x5d6776u32, 1.0) }
-priv fn col_teal() -> ui.Color { ui.Color.from_rgb(0x2dd4bfu32, 1.0) }
-priv fn col_amber() -> ui.Color { ui.Color.from_rgb(0xf59e0bu32, 1.0) }
+priv fn col_canvas() -> ui.Color { ui.Color.from_rgb(0x090d12u32, 1.0) }
+priv fn col_surface() -> ui.Color { ui.Color.from_rgb(0x10161fu32, 1.0) }
+priv fn col_card() -> ui.Color { ui.Color.from_rgb(0x141c27u32, 1.0) }
+priv fn col_card_hover() -> ui.Color { ui.Color.from_rgb(0x1b2635u32, 1.0) }
+priv fn col_well() -> ui.Color { ui.Color.from_rgb(0x0c1117u32, 1.0) }
+priv fn col_border() -> ui.Color { ui.Color.from_rgb(0x233042u32, 1.0) }
+priv fn col_border_hi() -> ui.Color { ui.Color.from_rgb(0x33455eu32, 1.0) }
+priv fn col_text() -> ui.Color { ui.Color.from_rgb(0xe9eff7u32, 1.0) }
+priv fn col_muted() -> ui.Color { ui.Color.from_rgb(0x8e9db2u32, 1.0) }
+priv fn col_faint() -> ui.Color { ui.Color.from_rgb(0x5e6d82u32, 1.0) }
+priv fn col_teal() -> ui.Color { ui.Color.from_rgb(0x1fe0b8u32, 1.0) }
+priv fn col_teal_bright() -> ui.Color { ui.Color.from_rgb(0x4bead0u32, 1.0) }
+priv fn col_on_teal() -> ui.Color { ui.Color.from_rgb(0x051714u32, 1.0) }
+priv fn col_amber() -> ui.Color { ui.Color.from_rgb(0xf5a524u32, 1.0) }
+priv fn col_danger() -> ui.Color { ui.Color.from_rgb(0xf05252u32, 1.0) }
+priv fn col_scrim() -> ui.Color { ui.Color.from_rgb(0x04070au32, 0.64) }
 
 // ---------------------------------------------------------------------------
 // Filesystem, IPC and process helpers
@@ -96,12 +124,24 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
 priv fn write_atomic_text(path: str, text: str) -> bool needs { std.sys.Fs } {
     let bytes = std.bytes.of_str(text)
     match try std.sys.Fs.write_atomic(path, bytes) {
         .Ok(_) => true,
         .Err(_) => false,
     }
+}
+
+priv fn set_notice(mut s: AppState, msg: view str, is_err: bool) {
+    s.notice = msg.to_owned()
+    s.notice_is_err = is_err
 }
 
 priv fn send_control(s: AppState, move cmd: sarab.Command) -> bool needs { std.sys.Fs } {
@@ -113,6 +153,41 @@ priv fn save_config_and_reload(s: AppState) needs { std.sys.Fs } {
     if s.worker_online {
         let _c = send_control(s, .Reload)
     }
+}
+
+priv fn save_downloads_store(s: AppState) needs { std.sys.Fs } {
+    let _w = write_atomic_text(s.downloads_path, sarab.encode_downloads(s.downloads.view_of()))
+}
+
+priv fn scan_cached_youtube_ids(data_dir: view str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let cache_dir = sarab.youtube_cache_dir(data_dir)
+    match try std.sys.Fs.list(cache_dir) {
+        .Ok(items) => {
+            for e in items {
+                if e.kind == .File && e.name.ends_with(".mp4") && !e.name.ends_with(".part.mp4") && e.name.len() == 15u64 {
+                    let cand = e.name[0..11u64]
+                    if sarab.is_youtube_id(cand) {
+                        out.push(cand.clone())
+                    }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    out
+}
+
+priv fn str_vecs_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
 }
 
 priv fn scan_library(mut s: AppState) -> bool needs { std.sys.Fs } {
@@ -144,25 +219,20 @@ priv fn scan_library(mut s: AppState) -> bool needs { std.sys.Fs } {
     }
     let yt_items = sarab.decode_youtube_list(read_text_or(s.youtube_path, ""))
     let fresh = sarab.Library.from_media(pics, vids, yt_items)
-    let same = fresh.pictures.len() == s.library.pictures.len()
-        && fresh.videos.len() == s.library.videos.len()
+    let fresh_cached = scan_cached_youtube_ids(s.data_dir)
+    let same = str_vecs_equal(fresh.pictures.view_of(), s.library.pictures.view_of())
+        && str_vecs_equal(fresh.videos.view_of(), s.library.videos.view_of())
+        && str_vecs_equal(fresh_cached.view_of(), s.cached_yt_ids.view_of())
         && fresh.youtube.len() == s.library.youtube.len()
-    if same {
-        for i in 0..fresh.pictures.len() {
-            if fresh.pictures[i] != s.library.pictures[i] { same = false }
-        }
-    }
-    if same {
-        for i in 0..fresh.videos.len() {
-            if fresh.videos[i] != s.library.videos[i] { same = false }
-        }
-    }
     if same {
         for i in 0..fresh.youtube.len() {
             if fresh.youtube[i].id != s.library.youtube[i].id
-                || fresh.youtube[i].title != s.library.youtube[i].title { same = false }
+                || fresh.youtube[i].title != s.library.youtube[i].title
+                || fresh.youtube[i].width != s.library.youtube[i].width
+                || fresh.youtube[i].height != s.library.youtube[i].height { same = false }
         }
     }
+    s.cached_yt_ids = fresh_cached
     if !same || s.entries.len() == 0u64 {
         s.library = fresh
         s.entries = s.library.entries()
@@ -219,26 +289,25 @@ priv fn launch_detached(program: str, args: [str]) -> bool needs { std.sys.Proce
     }
 }
 
-priv fn start_worker_process(mut s: AppState) needs { std.sys.Process } {
-    let worker_bin = sibling_exe_path(s.exe_path, "sarab.exe")
-    let ok = launch_detached(worker_bin, [])
-    if !ok {
-        let fallback_ok = launch_detached("dist\\sarab.exe", [])
-        if !fallback_ok {
-            s.notice = "Could not launch sarab.exe next to manager"
-            return
-        }
-    }
-    s.notice = "Starting Sarab worker..."
+priv fn resolve_worker_bin(s: AppState) -> str needs { std.sys.Fs } {
+    let sib = sibling_exe_path(s.exe_path, "sarab.exe")
+    if path_exists(sib) { sib } else { "dist\\sarab.exe" }
 }
 
-priv fn yt_fetch_script_text() -> str {
-    let s: str = ""
-    s.push("param([string]$$Id, [string]$$Fmt, [string]$$DataDir)\r\n")
-    s.push("$$ErrorActionPreference = 'Stop'\r\n")
-    s.push("$$job = Join-Path $$DataDir 'yt_job.txt'\r\n")
-    s.push("try {\r\n")
-    s.push("  Set-Content -NoNewline -Path $$job -Value 'downloading'\r\n")
+priv fn start_worker_process(mut s: AppState) needs { std.sys.Process, std.sys.Fs } {
+    let worker_bin = resolve_worker_bin(s)
+    if !launch_detached(worker_bin, []) {
+        set_notice(mut s, "Could not launch sarab.exe next to manager", true)
+        return
+    }
+    set_notice(mut s, "Starting Sarab worker...", false)
+}
+
+// ---------------------------------------------------------------------------
+// PowerShell background helpers: Direct YouTube Stream vs Controlled Download
+// ---------------------------------------------------------------------------
+
+priv fn ps_ensure_ytdlp_lines(mut s: str) {
     s.push("  $$binDir = Join-Path $$DataDir 'bin'\r\n")
     s.push("  $$cacheDir = Join-Path (Join-Path $$DataDir 'cache') 'youtube'\r\n")
     s.push("  New-Item -ItemType Directory -Force -Path $$binDir, $$cacheDir | Out-Null\r\n")
@@ -249,33 +318,62 @@ priv fn yt_fetch_script_text() -> str {
     s.push("      Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile $$ytdlp\r\n")
     s.push("    }\r\n")
     s.push("  }\r\n")
+}
+
+priv fn ps_thumb_download_lines(mut s: str) {
+    s.push("  $$jpg = Join-Path $$cacheDir \"$$Id.jpg\"\r\n")
+    s.push("  if (-not (Test-Path $$jpg)) {\r\n")
+    s.push("    try { Invoke-WebRequest -UseBasicParsing -Uri \"https://i.ytimg.com/vi/$$Id/maxresdefault.jpg\" -OutFile $$jpg } catch {\r\n")
+    s.push("      try { Invoke-WebRequest -UseBasicParsing -Uri \"https://i.ytimg.com/vi/$$Id/hqdefault.jpg\" -OutFile $$jpg } catch {}\r\n")
+    s.push("    }\r\n")
+    s.push("  }\r\n")
+}
+
+priv fn ps_write_atomic_lines(mut s: str, var_path: view str, var_body: view str) {
+    s.push("  $$tmp = \"")
+    s.push(var_path)
+    s.push(".tmp\"\r\n")
+    s.push("  [System.IO.File]::WriteAllText($$tmp, ")
+    s.push(var_body)
+    s.push(", [System.Text.UTF8Encoding]::new($$false))\r\n")
+    s.push("  Move-Item -Force $$tmp ")
+    s.push(var_path)
+    s.push("\r\n")
+}
+
+priv fn yt_stream_script_text() -> str {
+    let s: str = ""
+    s.push("param([string]$$Id, [string]$$Fmt, [int]$$MaxH, [string]$$DataDir)\r\n")
+    s.push("$$ErrorActionPreference = 'Stop'\r\n")
+    s.push("$$job = Join-Path $$DataDir 'yt_stream_job.txt'\r\n")
+    s.push("try {\r\n")
+    s.push("  Set-Content -NoNewline -Path $$job -Value \"resolving:$$Id\"\r\n")
+    ps_ensure_ytdlp_lines(mut s)
     s.push("  $$watch = \"https://www.youtube.com/watch?v=$$Id\"\r\n")
-    s.push("  $$meta = & $$ytdlp --no-playlist --no-warnings -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s\" $$watch 2>&1\r\n")
-    s.push("  if ($$LASTEXITCODE -ne 0) { throw \"yt-dlp metadata failed\" }\r\n")
+    s.push("  $$meta = & $$ytdlp --no-playlist --no-warnings -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>&1\r\n")
+    s.push("  if ($$LASTEXITCODE -ne 0) { throw \"yt-dlp stream lookup failed\" }\r\n")
     s.push("  $$lines = ($$meta -join \"`n\") -split \"`r?`n\"\r\n")
     s.push("  $$title = if ($$lines.Length -ge 1 -and $$lines[0].Trim()) { $$lines[0].Trim() } else { $$Id }\r\n")
-    s.push("  $$vw = 0; $$vh = 0; $$vfps = 0\r\n")
+    s.push("  $$vw = 0; $$vh = 0; $$vfps = 0; $$streamUrl = ''\r\n")
     s.push("  if ($$lines.Length -ge 2) { [int]::TryParse($$lines[1], [ref]$$vw) | Out-Null }\r\n")
     s.push("  if ($$lines.Length -ge 3) { [int]::TryParse($$lines[2], [ref]$$vh) | Out-Null }\r\n")
     s.push("  if ($$lines.Length -ge 4) { $$d = 0.0; if ([double]::TryParse($$lines[3], [ref]$$d)) { $$vfps = [int][math]::Round($$d) } }\r\n")
-    s.push("  $$mp4 = Join-Path $$cacheDir \"$$Id.mp4\"\r\n")
-    s.push("  $$part = Join-Path $$cacheDir \"$$Id.part.mp4\"\r\n")
-    s.push("  if (Test-Path $$part) { Remove-Item -Force $$part }\r\n")
-    s.push("  & $$ytdlp --no-playlist --no-warnings --no-part -f $$Fmt -o $$part $$watch | Out-Null\r\n")
-    s.push("  if ($$LASTEXITCODE -ne 0 -or -not (Test-Path $$part)) { throw \"Video download failed\" }\r\n")
-    s.push("  Move-Item -Force $$part $$mp4\r\n")
-    s.push("  $$jpg = Join-Path $$cacheDir \"$$Id.jpg\"\r\n")
-    s.push("  try { Invoke-WebRequest -UseBasicParsing -Uri \"https://i.ytimg.com/vi/$$Id/maxresdefault.jpg\" -OutFile $$jpg } catch {\r\n")
-    s.push("    try { Invoke-WebRequest -UseBasicParsing -Uri \"https://i.ytimg.com/vi/$$Id/hqdefault.jpg\" -OutFile $$jpg } catch {}\r\n")
+    s.push("  for ($$k = 4; $$k -lt $$lines.Length; $$k++) {\r\n")
+    s.push("    $$cand = $$lines[$$k].Trim()\r\n")
+    s.push("    if ($$cand.StartsWith('https://') -or $$cand.StartsWith('http://')) { $$streamUrl = $$cand; break }\r\n")
     s.push("  }\r\n")
+    s.push("  if (-not $$streamUrl) { throw 'No direct video stream URL returned' }\r\n")
+    s.push("  [int64]$$exp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 18000\r\n")
+    s.push("  if ($$streamUrl -match '[?&]expire=(\\d+)') { [int64]::TryParse($$Matches[1], [ref]$$exp) | Out-Null }\r\n")
+    ps_thumb_download_lines(mut s)
     s.push("  $$ytFile = Join-Path $$DataDir 'youtube.json'\r\n")
     s.push("  $$items = @()\r\n")
     s.push("  if (Test-Path $$ytFile) {\r\n")
     s.push("    try { $$parsed = Get-Content -Raw $$ytFile | ConvertFrom-Json; if ($$parsed.items) { $$items = @($$parsed.items | Where-Object { $$_.id -ne $$Id }) } } catch {}\r\n")
     s.push("  }\r\n")
-    s.push("  $$items += [pscustomobject]@{ id = $$Id; title = $$title; url = $$watch; width = $$vw; height = $$vh; fps = $$vfps }\r\n")
+    s.push("  $$items += [pscustomobject]@{ id = $$Id; title = $$title; url = $$watch; stream_url = $$streamUrl; stream_expires_unix = $$exp; max_height = $$MaxH; width = $$vw; height = $$vh; fps = $$vfps }\r\n")
     s.push("  $$json = @{ items = $$items } | ConvertTo-Json -Depth 4\r\n")
-    s.push("  [System.IO.File]::WriteAllText($$ytFile, $$json, [System.Text.UTF8Encoding]::new($$false))\r\n")
+    ps_write_atomic_lines(mut s, "$$ytFile", "$$json")
     s.push("  Set-Content -NoNewline -Path $$job -Value \"done:$$Id\"\r\n")
     s.push("} catch {\r\n")
     s.push("  Set-Content -NoNewline -Path $$job -Value \"error:$$($$_.Exception.Message)\"\r\n")
@@ -283,46 +381,251 @@ priv fn yt_fetch_script_text() -> str {
     s
 }
 
-priv fn start_youtube_download(mut s: AppState, id: str) needs { std.sys.Fs, std.sys.Process } {
-    if !write_atomic_text(s.yt_script_path, yt_fetch_script_text()) {
-        s.notice = "Could not write YouTube helper script"
+priv fn yt_dl_script_text() -> str {
+    let s: str = ""
+    s.push("param([string]$$Id, [string]$$Title, [string]$$Fmt, [int]$$MaxH, [string]$$DataDir)\r\n")
+    s.push("$$ErrorActionPreference = 'Stop'\r\n")
+    s.push("$$dlFile = Join-Path $$DataDir 'yt_downloads.json'\r\n")
+    s.push("function Read-DlState([string]$$TargetId) {\r\n")
+    s.push("  if (-not (Test-Path $$dlFile)) { return '' }\r\n")
+    s.push("  try {\r\n")
+    s.push("    $$p = Get-Content -Raw $$dlFile | ConvertFrom-Json\r\n")
+    s.push("    foreach ($$it in $$p.items) { if ($$it.id -eq $$TargetId) { return [string]$$it.state } }\r\n")
+    s.push("  } catch {}\r\n")
+    s.push("  return ''\r\n")
+    s.push("}\r\n")
+    s.push("function Save-DlJob([string]$$State, [int64]$$ProcPid, [int]$$PctX10, [string]$$Dl, [string]$$Tot, [string]$$Spd, [string]$$Eta, [string]$$Err) {\r\n")
+    s.push("  $$now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()\r\n")
+    s.push("  $$items = @()\r\n")
+    s.push("  if (Test-Path $$dlFile) {\r\n")
+    s.push("    try { $$p = Get-Content -Raw $$dlFile | ConvertFrom-Json; if ($$p.items) { $$items = @($$p.items | Where-Object { $$_.id -ne $$Id }) } } catch {}\r\n")
+    s.push("  }\r\n")
+    s.push("  $$items += [pscustomobject]@{ id=$$Id; title=$$Title; max_height=$$MaxH; state=$$State; pid=$$ProcPid; pct_x10=$$PctX10; downloaded_str=$$Dl; total_str=$$Tot; speed_str=$$Spd; eta_str=$$Eta; error=$$Err; updated_unix=$$now }\r\n")
+    s.push("  $$json = @{ items = $$items } | ConvertTo-Json -Depth 4\r\n")
+    s.push("  $$tmp = \"$$dlFile.tmp\"\r\n")
+    s.push("  try { [System.IO.File]::WriteAllText($$tmp, $$json, [System.Text.UTF8Encoding]::new($$false)); Move-Item -Force $$tmp $$dlFile } catch {}\r\n")
+    s.push("}\r\n")
+    s.push("try {\r\n")
+    ps_ensure_ytdlp_lines(mut s)
+    s.push("  $$watch = \"https://www.youtube.com/watch?v=$$Id\"\r\n")
+    s.push("  if (-not $$Title -or $$Title -eq $$Id) {\r\n")
+    s.push("    try {\r\n")
+    s.push("      $$meta = & $$ytdlp --no-playlist --no-warnings -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>&1\r\n")
+    s.push("      if ($$LASTEXITCODE -eq 0) {\r\n")
+    s.push("        $$ls = ($$meta -join \"`n\") -split \"`r?`n\"\r\n")
+    s.push("        if ($$ls.Length -ge 1 -and $$ls[0].Trim()) { $$Title = $$ls[0].Trim() }\r\n")
+    s.push("        $$vw=0; $$vh=0; $$vfps=0; $$su=''\r\n")
+    s.push("        if ($$ls.Length -ge 2) { [int]::TryParse($$ls[1],[ref]$$vw)|Out-Null }\r\n")
+    s.push("        if ($$ls.Length -ge 3) { [int]::TryParse($$ls[2],[ref]$$vh)|Out-Null }\r\n")
+    s.push("        if ($$ls.Length -ge 4) { $$d=0.0; if([double]::TryParse($$ls[3],[ref]$$d)){$$vfps=[int][math]::Round($$d)} }\r\n")
+    s.push("        for ($$k=4; $$k -lt $$ls.Length; $$k++) { if ($$ls[$$k].StartsWith('http')) { $$su=$$ls[$$k].Trim(); break } }\r\n")
+    s.push("        [int64]$$exp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 18000\r\n")
+    s.push("        if ($$su -match '[?&]expire=(\\d+)') { [int64]::TryParse($$Matches[1],[ref]$$exp)|Out-Null }\r\n")
+    s.push("        $$ytFile = Join-Path $$DataDir 'youtube.json'; $$yts = @()\r\n")
+    s.push("        if (Test-Path $$ytFile) { try { $$py = Get-Content -Raw $$ytFile | ConvertFrom-Json; if ($$py.items) { $$yts = @($$py.items | Where-Object { $$_.id -ne $$Id }) } } catch {} }\r\n")
+    s.push("        $$yts += [pscustomobject]@{ id=$$Id; title=$$Title; url=$$watch; stream_url=$$su; stream_expires_unix=$$exp; max_height=$$MaxH; width=$$vw; height=$$vh; fps=$$vfps }\r\n")
+    s.push("        $$yj = @{ items=$$yts } | ConvertTo-Json -Depth 4\r\n")
+    s.push("        $$ytmp = \"$$ytFile.tmp\"; [System.IO.File]::WriteAllText($$ytmp, $$yj, [System.Text.UTF8Encoding]::new($$false)); Move-Item -Force $$ytmp $$ytFile\r\n")
+    s.push("      }\r\n")
+    s.push("    } catch {}\r\n")
+    s.push("  }\r\n")
+    ps_thumb_download_lines(mut s)
+    s.push("  $$mp4 = Join-Path $$cacheDir \"$$Id.mp4\"\r\n")
+    s.push("  $$part = Join-Path $$cacheDir \"$$Id.part.mp4\"\r\n")
+    s.push("  $$psi = New-Object System.Diagnostics.ProcessStartInfo\r\n")
+    s.push("  $$psi.FileName = $$ytdlp\r\n")
+    s.push("  $$psi.Arguments = \"--no-playlist --no-warnings --newline --progress --continue --no-mtime -f `\"$$Fmt`\" -o `\"$$part`\" `\"$$watch`\"\"\r\n")
+    s.push("  $$psi.UseShellExecute = $$false\r\n")
+    s.push("  $$psi.RedirectStandardOutput = $$true\r\n")
+    s.push("  $$psi.RedirectStandardError = $$false\r\n")
+    s.push("  $$psi.CreateNoWindow = $$true\r\n")
+    s.push("  $$proc = [System.Diagnostics.Process]::Start($$psi)\r\n")
+    s.push("  $$lastWrite = [DateTime]::UtcNow\r\n")
+    s.push("  $$pct = 0; $$dl = ''; $$tot = ''; $$spd = ''; $$eta = ''\r\n")
+    s.push("  Save-DlJob 'Downloading' $$proc.Id 0 '' '' '' '' ''\r\n")
+    s.push("  while (($$ln = $$proc.StandardOutput.ReadLine()) -ne $$null) {\r\n")
+    s.push("    if ($$ln -match '\\[download\\]\\s+~?\\s*([0-9]+(?:\\.[0-9]+)?)%\\s+of\\s+~?\\s*(\\S+)(?:\\s+at\\s+(\\S+))?(?:\\s+ETA\\s+(\\S+))?') {\r\n")
+    s.push("      $$pfloat = 0.0\r\n")
+    s.push("      [double]::TryParse($$Matches[1], [System.Globalization.CultureInfo]::InvariantCulture, [ref]$$pfloat) | Out-Null\r\n")
+    s.push("      $$pct = [int][math]::Min(1000, [math]::Max(0, [math]::Round($$pfloat * 10)))\r\n")
+    s.push("      $$tot = $$Matches[2]\r\n")
+    s.push("      $$spd = if ($$Matches[3]) { $$Matches[3] } else { '' }\r\n")
+    s.push("      $$eta = if ($$Matches[4]) { $$Matches[4] } else { '' }\r\n")
+    s.push("      if ($$pct -gt 0 -and $$tot) { $$dl = \"$$($$pct / 10)% of $$tot\" }\r\n")
+    s.push("      if (([DateTime]::UtcNow - $$lastWrite).TotalMilliseconds -ge 250) {\r\n")
+    s.push("        $$curSt = Read-DlState $$Id\r\n")
+    s.push("        if ($$curSt -eq 'Paused' -or $$curSt -eq 'Cancelled') { try { $$proc.Kill() } catch {}; exit 0 }\r\n")
+    s.push("        Save-DlJob 'Downloading' $$proc.Id $$pct $$dl $$tot $$spd $$eta ''\r\n")
+    s.push("        $$lastWrite = [DateTime]::UtcNow\r\n")
+    s.push("      }\r\n")
+    s.push("    }\r\n")
+    s.push("  }\r\n")
+    s.push("  $$proc.WaitForExit()\r\n")
+    s.push("  $$curSt = Read-DlState $$Id\r\n")
+    s.push("  if ($$curSt -eq 'Paused' -or $$curSt -eq 'Cancelled') { exit 0 }\r\n")
+    s.push("  if ($$proc.ExitCode -eq 0 -and (Test-Path $$part)) {\r\n")
+    s.push("    Move-Item -Force $$part $$mp4\r\n")
+    s.push("    Save-DlJob 'Done' 0 1000 $$tot $$tot '' '' ''\r\n")
+    s.push("  } else {\r\n")
+    s.push("    Save-DlJob 'Failed' 0 $$pct $$dl $$tot '' '' \"yt-dlp exited $$($$proc.ExitCode)\"\r\n")
+    s.push("  }\r\n")
+    s.push("} catch {\r\n")
+    s.push("  $$curSt = Read-DlState $$Id\r\n")
+    s.push("  if ($$curSt -ne 'Paused' -and $$curSt -ne 'Cancelled') {\r\n")
+    s.push("    Save-DlJob 'Failed' 0 0 '' '' '' '' ($$_.Exception.Message)\r\n")
+    s.push("  }\r\n")
+    s.push("}\r\n")
+    s
+}
+
+priv fn find_youtube_entry(s: AppState, id: view str) -> Option<sarab.YouTubeEntry> {
+    for i in 0..s.library.youtube.len() {
+        let y = s.library.youtube[i]
+        if y.id == id {
+            return .Some(sarab.YouTubeEntry {
+                id: y.id.clone(),
+                title: y.title.clone(),
+                url: y.url.clone(),
+                stream_url: y.stream_url.clone(),
+                stream_expires_unix: y.stream_expires_unix,
+                max_height: y.max_height,
+                width: y.width,
+                height: y.height,
+                fps: y.fps,
+            })
+        }
+    }
+    .None
+}
+
+priv fn start_youtube_stream(mut s: AppState, id: str) needs { std.sys.Fs, std.sys.Process } {
+    if !write_atomic_text(s.yt_stream_script_path, yt_stream_script_text()) {
+        set_notice(mut s, "Could not write stream helper script", true)
         return
     }
     let h = yt_height_at(s.yt_height_ix)
-    let fmt = youtube_format_spec(h)
-    let _j = write_atomic_text(s.yt_job_path, "downloading")
+    let fmt = sarab.youtube_stream_format_spec(h)
+    let _j = write_atomic_text(s.yt_stream_job_path, "resolving:${id}")
     let args = [
         "-NoProfile",
         "-WindowStyle", "Hidden",
         "-ExecutionPolicy", "Bypass",
-        "-File", s.yt_script_path.clone(),
+        "-File", s.yt_stream_script_path.clone(),
         id.clone(),
         fmt,
+        "${h}",
         s.data_dir.clone(),
     ]
     if launch_detached("powershell.exe", args) {
-        s.yt_busy = true
-        s.notice = "Downloading YouTube (${h}p)..."
+        s.yt_resolving = true
+        set_notice(mut s, "Resolving ${h}p live stream...", false)
     } else {
-        s.yt_busy = false
-        s.notice = "Failed to start YouTube downloader"
+        s.yt_resolving = false
+        set_notice(mut s, "Failed to start YouTube stream lookup", true)
     }
 }
 
-priv fn poll_youtube_job(mut s: AppState) needs { std.sys.Fs } {
-    if !path_exists(s.yt_job_path) {
+priv fn upsert_download_job(mut s: AppState, move job: sarab.DownloadJob) needs { std.sys.Fs } {
+    let next: Vec<sarab.DownloadJob> = []
+    let replaced = false
+    for i in 0..s.downloads.len() {
+        if s.downloads[i].id == job.id {
+            next.push(sarab.clone_download_job(job))
+            replaced = true
+        } else {
+            next.push(sarab.clone_download_job(s.downloads[i]))
+        }
+    }
+    if !replaced {
+        next.push(move job)
+    }
+    s.downloads = next
+    save_downloads_store(s)
+}
+
+priv fn start_youtube_download(mut s: AppState, id: str, max_h: u32, title_hint: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !write_atomic_text(s.yt_dl_script_path, yt_dl_script_text()) {
+        set_notice(mut s, "Could not write download helper script", true)
         return
     }
-    let status_txt = read_text_or(s.yt_job_path, "").trim()
-    if status_txt == "downloading" {
-        s.yt_busy = true
+    let title = if title_hint.len() > 0u64 {
+        title_hint
+    } else if find_youtube_entry(s, id) is .Some(y) {
+        y.title
+    } else {
+        id.clone()
+    }
+    let prev_pct = if find_job_index(s.downloads.view_of(), id) is .Some(ix) {
+        s.downloads[ix].pct_x10
+    } else {
+        0u32
+    }
+    upsert_download_job(mut s, sarab.DownloadJob {
+        id: id.clone(),
+        title: title.clone(),
+        max_height: max_h,
+        state: .Queued,
+        pid: 0u64,
+        pct_x10: prev_pct,
+        downloaded_str: "",
+        total_str: "",
+        speed_str: "",
+        eta_str: "",
+        error: "",
+        updated_unix: now_unix_s(),
+    })
+    let fmt = sarab.youtube_stream_format_spec(max_h)
+    let args = [
+        "-NoProfile",
+        "-WindowStyle", "Hidden",
+        "-ExecutionPolicy", "Bypass",
+        "-File", s.yt_dl_script_path.clone(),
+        id.clone(),
+        title,
+        fmt,
+        "${max_h}",
+        s.data_dir.clone(),
+    ]
+    if launch_detached("powershell.exe", args) {
+        set_notice(mut s, "Queued ${max_h}p offline download", false)
+    } else {
+        set_notice(mut s, "Failed to launch download process", true)
+    }
+}
+
+priv fn cleanup_youtube_part_files(s: AppState, id: view str) needs { std.sys.Fs } {
+    let dir = sarab.youtube_cache_dir(s.data_dir)
+    remove_quiet(sarab.join_path(dir, "${id}.part.mp4"))
+    remove_quiet(sarab.join_path(dir, "${id}.part.mp4.part"))
+    remove_quiet(sarab.join_path(dir, "${id}.part.mp4.ytdl"))
+    remove_quiet(sarab.join_path(dir, "${id}.part"))
+}
+
+priv fn has_youtube_part_file(s: AppState, id: view str) -> bool needs { std.sys.Fs } {
+    let dir = sarab.youtube_cache_dir(s.data_dir)
+    path_exists(sarab.join_path(dir, "${id}.part.mp4.part")) || path_exists(sarab.join_path(dir, "${id}.part.mp4"))
+}
+
+priv fn kill_download_pid(pid: u64) needs { std.sys.Process } {
+    if pid > 0u64 {
+        let _k = try std.sys.Process.kill(pid, 9i32)
+    }
+}
+
+priv fn poll_stream_job(mut s: AppState) needs { std.sys.Fs } {
+    if !path_exists(s.yt_stream_job_path) {
         return
     }
-    if status_txt.starts_with("done:") {
-        let id = status_txt[5..].clone()
-        match try std.sys.Fs.remove(s.yt_job_path) { .Ok(_) => {}, .Err(_) => {} }
-        s.yt_busy = false
-        let _changed = scan_library(mut s)
+    let txt = read_text_or(s.yt_stream_job_path, "").trim()
+    if txt.starts_with("resolving:") {
+        s.yt_resolving = true
+        return
+    }
+    if txt.starts_with("done:") {
+        let id = txt[5..].clone()
+        remove_quiet(s.yt_stream_job_path)
+        s.yt_resolving = false
+        let _c = scan_library(mut s)
         s.thumbs_dirty = true
         if sarab.is_youtube_id(id) {
             let wid = "youtube:${id}"
@@ -331,17 +634,67 @@ priv fn poll_youtube_job(mut s: AppState) needs { std.sys.Fs } {
             }
             apply_wallpaper_id(mut s, wid)
             s.yt_field.set("")
-            s.notice = "YouTube wallpaper ready"
+            set_notice(mut s, "Streaming directly from YouTube (no file saved)", false)
         }
         return
     }
-    if status_txt.starts_with("error:") {
-        let err = status_txt[6..].clone()
-        match try std.sys.Fs.remove(s.yt_job_path) { .Ok(_) => {}, .Err(_) => {} }
-        s.yt_busy = false
-        s.notice = if err.len() > 0u64 { err } else { "YouTube download failed" }
+    if txt.starts_with("error:") {
+        let err = txt[6..].clone()
+        remove_quiet(s.yt_stream_job_path)
+        s.yt_resolving = false
+        set_notice(mut s, if err.len() > 0u64 { err } else { "Stream lookup failed" }, true)
     }
 }
+
+priv fn poll_downloads_store(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    if !path_exists(s.downloads_path) {
+        return
+    }
+    let raw = read_text_or(s.downloads_path, "")
+    let parsed = sarab.decode_downloads(raw)
+    let now = now_unix_s()
+    let recovered = false
+    let had_new_done = false
+    let prev_done = 0u64
+    for i in 0..s.downloads.len() {
+        if s.downloads[i].state == .Done { prev_done += 1u64 }
+    }
+    let cur_done = 0u64
+    for i in 0..parsed.len() {
+        let j = parsed[i]
+        if sarab.is_download_active(j.state) && j.updated_unix > 0u64 && now > j.updated_unix + 20u64 {
+            parsed[i].state = if has_youtube_part_file(s, j.id) { .Paused } else { .Failed }
+            parsed[i].pid = 0u64
+            parsed[i].speed_str = ""
+            parsed[i].eta_str = ""
+            if parsed[i].state == .Failed {
+                parsed[i].error = "Download stopped unexpectedly"
+            }
+            recovered = true
+        }
+        if parsed[i].state == .Done {
+            cur_done += 1u64
+        }
+    }
+    if cur_done > prev_done {
+        had_new_done = true
+    }
+    s.downloads = parsed
+    if recovered {
+        save_downloads_store(s)
+    }
+    if had_new_done {
+        let _c = scan_library(mut s)
+        if s.worker_online {
+            let _r = send_control(s, .Reload)
+        }
+        set_notice(mut s, "Offline download complete", false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnails (scenes, pictures, YouTube jpg, local video extracted RGBA)
+// ---------------------------------------------------------------------------
 
 priv fn find_thumb(thumbs: [ThumbSlot], id: view str) -> Option<u64> {
     for i in 0..thumbs.len() {
@@ -366,7 +719,31 @@ priv fn upload_image_thumb(id: str, path: str, mut sh: ui.Window) -> ThumbSlot n
     ThumbSlot { id: id.clone(), img, failed: img.is_none() }
 }
 
-priv fn build_entry_thumb(s: AppState, entry: sarab.Wallpaper, mut sh: ui.Window) -> ThumbSlot needs { ui.WindowHost, std.sys.Fs } {
+priv fn resolve_local_video_full_path(s: AppState, key: view str) -> Option<str> needs { std.sys.Fs } {
+    let p1 = sarab.video_path(s.videos_dir, key)
+    if path_exists(p1) { return .Some(p1) }
+    let p2 = sarab.picture_path(s.pictures_dir, key)
+    if path_exists(p2) { return .Some(p2) }
+    .None
+}
+
+priv fn spawn_video_thumb_if_needed(mut s: AppState, file_name: view str) needs { std.sys.Fs, std.sys.Process } {
+    if contains_str(s.thumb_pending.view_of(), file_name) {
+        return
+    }
+    let out_rgba = sarab.video_thumb_path(s.data_dir, file_name)
+    if path_exists(out_rgba) {
+        return
+    }
+    let .Some(vid_path) = resolve_local_video_full_path(s, file_name) else {
+        return
+    }
+    s.thumb_pending.push(file_name.to_owned())
+    let worker_bin = resolve_worker_bin(s)
+    let _ok = launch_detached(worker_bin, ["--thumb", vid_path, out_rgba])
+}
+
+priv fn build_entry_thumb(mut s: AppState, entry: sarab.Wallpaper, mut sh: ui.Window) -> ThumbSlot needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
     let id = entry.id()
     match entry.kind {
         .Scene => {
@@ -379,6 +756,17 @@ priv fn build_entry_thumb(s: AppState, entry: sarab.Wallpaper, mut sh: ui.Window
             upload_image_thumb(id, path, mut sh)
         }
         .Video => {
+            let rgba_path = sarab.video_thumb_path(s.data_dir, entry.key)
+            if path_exists(rgba_path) {
+                match try std.sys.Fs.read_regular_bounded(rgba_path, 300_000u64) {
+                    .Ok(bytes) if bytes.len() == VIDEO_THUMB_BYTES => {
+                        let img = sh.upload_image(bytes.view_of(), THUMB_W.to_u64(), THUMB_H.to_u64())
+                        return ThumbSlot { id, img, failed: img.is_none() }
+                    }
+                    _ => {}
+                }
+            }
+            spawn_video_thumb_if_needed(mut s, entry.key)
             ThumbSlot { id, img: ui.ImageId.none(), failed: false }
         }
         .YouTube => {
@@ -392,7 +780,7 @@ priv fn build_entry_thumb(s: AppState, entry: sarab.Wallpaper, mut sh: ui.Window
     }
 }
 
-priv fn sync_thumbnails(mut s: AppState, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs } {
+priv fn sync_thumbnails(mut s: AppState, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
     if !s.thumbs_dirty {
         return false
     }
@@ -409,13 +797,15 @@ priv fn sync_thumbnails(mut s: AppState, mut sh: ui.Window) -> bool needs { ui.W
         let id = entry.id()
         if find_thumb(s.thumbs.view_of(), id) is .Some(old_ix) {
             let prev = s.thumbs[old_ix]
-            if prev.img.is_none() && entry.kind == .YouTube && path_exists(sarab.youtube_thumb_path(s.data_dir, entry.key)) {
-                next_thumbs.push(build_entry_thumb(s, entry, mut sh))
+            let ready_yt = prev.img.is_none() && entry.kind == .YouTube && path_exists(sarab.youtube_thumb_path(s.data_dir, entry.key))
+            let ready_vid = prev.img.is_none() && entry.kind == .Video && path_exists(sarab.video_thumb_path(s.data_dir, entry.key))
+            if ready_yt || ready_vid {
+                next_thumbs.push(build_entry_thumb(mut s, entry, mut sh))
             } else {
                 next_thumbs.push(ThumbSlot { id: prev.id.clone(), img: prev.img, failed: prev.failed })
             }
         } else {
-            next_thumbs.push(build_entry_thumb(s, entry, mut sh))
+            next_thumbs.push(build_entry_thumb(mut s, entry, mut sh))
         }
     }
     s.thumbs = next_thumbs
@@ -432,40 +822,25 @@ priv fn entry_thumb_id(s: AppState, id: view str) -> (ui.ImageId, bool) {
     }
 }
 
-priv fn find_youtube_entry(s: AppState, id: view str) -> Option<sarab.YouTubeEntry> {
-    for i in 0..s.library.youtube.len() {
-        let y = s.library.youtube[i]
-        if y.id == id {
-            return .Some(sarab.YouTubeEntry {
-                id: y.id.clone(),
-                title: y.title.clone(),
-                url: y.url.clone(),
-                width: y.width,
-                height: y.height,
-                fps: y.fps,
-            })
-        }
-    }
-    .None
-}
-
 priv fn entry_subtitle(s: AppState, e: sarab.Wallpaper) -> str {
     match e.kind {
         .Scene => {
             if sarab.scene_info(e.key) is .Some(info) {
                 info.subtitle
             } else {
-                "Procedural shader scene"
+                "Procedural GPU-ready shader scene"
             }
         }
-        .Picture => "Static picture · ${e.key}"
-        .Video => "GPU hardware video · ${e.key}"
+        .Picture => "Local picture · ${e.key}"
+        .Video => "Local video (GPU DirectComposition) · ${e.key}"
         .YouTube => {
+            let offline = contains_str(s.cached_yt_ids.view_of(), e.key)
+            let mode_lbl = if offline { "Offline MP4" } else { "Direct Live Stream" }
             if find_youtube_entry(s, e.key) is .Some(y) && y.height > 0u32 {
                 let fps_txt = if y.fps > 0u32 { " · ${y.fps} fps" } else { "" }
-                "YouTube · ${y.width}x${y.height}${fps_txt}"
+                "${mode_lbl} · ${y.width}x${y.height}${fps_txt}"
             } else {
-                "YouTube · ${e.key}"
+                "${mode_lbl} · ${e.key}"
             }
         }
     }
@@ -481,33 +856,48 @@ priv fn apply_wallpaper_id(mut s: AppState, id: str) needs { std.sys.Fs } {
     let _sel = write_atomic_text(s.selection_path, sarab.encode_selection(valid_id))
     if s.worker_online {
         if send_control(s, .Set { wallpaper: valid_id }) {
-            s.notice = ""
+            set_notice(mut s, "", false)
         } else {
-            s.notice = "Failed to send command to worker"
+            set_notice(mut s, "Failed to send command to worker", true)
         }
     } else {
-        s.notice = "Saved selection (worker offline)"
+        set_notice(mut s, "Selection saved (start worker to apply)", false)
     }
 }
 
 priv fn app_shell(_s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(1060.0, 740.0),
-            min: .Some(ui.app.Size.new(900.0, 640.0)),
+            initial_size: ui.app.Size.new(1180.0, 780.0),
+            min: .Some(ui.app.Size.new(980.0, 660.0)),
             close: .Close,
         },
         theme: .Dark,
     }
-    sh.window_with(ui.app.MAIN, "Sarab — Desktop Wallpaper Manager", spec)
+    sh.window_with(ui.app.MAIN, "Sarab — Desktop Wallpaper Studio", spec)
     sh.every("poll", std.time.millis(POLL_MS), Msg.Poll)
+}
+
+priv fn check_pending_video_thumbs(mut s: AppState) needs { std.sys.Fs } {
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        if e.kind == .Video {
+            let (img, _) = entry_thumb_id(s, e.id())
+            if img.is_none() && path_exists(sarab.video_thumb_path(s.data_dir, e.key)) {
+                s.thumbs_dirty = true
+                return
+            }
+        }
+    }
 }
 
 priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     match move msg {
         .Poll => {
             refresh_status(mut s)
-            poll_youtube_job(mut s)
+            poll_stream_job(mut s)
+            poll_downloads_store(mut s)
+            check_pending_video_thumbs(mut s)
             let now = std.sys.Clock.now()
             if now - s.last_scan_ns >= SCAN_MS.to_u64() * 1_000_000u64 {
                 s.last_scan_ns = now
@@ -516,14 +906,22 @@ priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         }
         .Rescan => {
             s.last_scan_ns = std.sys.Clock.now()
+            s.thumb_pending = Vec.new()
             let _changed = scan_library(mut s)
+            s.thumbs_dirty = true
             if s.worker_online {
                 let _c = send_control(s, .Reload)
             }
-            s.notice = "Library refreshed"
+            set_notice(mut s, "Library refreshed", false)
         }
         .SwitchTab { tab } => {
             s.active_tab = tab
+        }
+        .SearchEdit { change } => {
+            let _ = s.search_field.apply_change(change)
+        }
+        .ClearSearch => {
+            s.search_field.set("")
         }
         .SelectEntry { index } => {
             if index < s.entries.len() {
@@ -568,41 +966,166 @@ priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .YtEdit { change } => {
             let _ = s.yt_field.apply_change(change)
         }
-        .AddYouTube => {
-            if s.yt_busy {
-                s.notice = "Download already in progress..."
+        .StreamYouTube => {
+            if s.yt_resolving {
+                set_notice(mut s, "Already resolving live stream...", false)
             } else {
                 match sarab.parse_youtube_url(s.yt_field.value) {
-                    .Some(id) => start_youtube_download(mut s, id)
-                    .None => s.notice = "Paste a valid YouTube link or 11-char ID"
+                    .Some(id) => start_youtube_stream(mut s, id)
+                    .None => set_notice(mut s, "Paste a valid YouTube link or 11-char ID", true)
                 }
             }
         }
-        .RemoveYouTube => {
-            if s.selected_id.starts_with("youtube:") {
-                let target_id = s.selected_id[8..].clone()
-                let kept: Vec<sarab.YouTubeEntry> = []
-                for y in s.library.youtube {
-                    if y.id != target_id {
-                        kept.push(sarab.YouTubeEntry {
-                            id: y.id.clone(),
-                            title: y.title.clone(),
-                            url: y.url.clone(),
-                            width: y.width,
-                            height: y.height,
-                            fps: y.fps,
-                        })
-                    }
+        .QueueDownloadFromBar => {
+            match sarab.parse_youtube_url(s.yt_field.value) {
+                .Some(id) => {
+                    let h = yt_height_at(s.yt_height_ix)
+                    start_youtube_download(mut s, id, h, "")
+                    s.yt_field.set("")
                 }
-                let _w = write_atomic_text(s.youtube_path, sarab.encode_youtube_list(kept.view_of()))
-                match try std.sys.Fs.remove(sarab.youtube_video_path(s.data_dir, target_id)) { .Ok(_) => {}, .Err(_) => {} }
-                match try std.sys.Fs.remove(sarab.youtube_thumb_path(s.data_dir, target_id)) { .Ok(_) => {}, .Err(_) => {} }
-                let _c = scan_library(mut s)
-                if s.worker_online {
-                    let _r = send_control(s, .Reload)
-                }
-                s.notice = "Removed YouTube wallpaper"
+                .None => set_notice(mut s, "Paste a valid YouTube link or 11-char ID", true)
             }
+        }
+        .DownloadYouTube { id } => {
+            let h = yt_height_at(s.yt_height_ix)
+            start_youtube_download(mut s, id, h, "")
+        }
+        .RefreshYouTubeStream { id } => {
+            start_youtube_stream(mut s, id)
+        }
+        .PauseDownload { id } => {
+            if find_job_index(s.downloads.view_of(), id) is .Some(ix) {
+                let job = sarab.clone_download_job(s.downloads[ix])
+                let kill_pid = job.pid
+                upsert_download_job(mut s, sarab.DownloadJob {
+                    id: job.id,
+                    title: job.title,
+                    max_height: job.max_height,
+                    state: .Paused,
+                    pid: 0u64,
+                    pct_x10: job.pct_x10,
+                    downloaded_str: job.downloaded_str,
+                    total_str: job.total_str,
+                    speed_str: "",
+                    eta_str: "",
+                    error: "",
+                    updated_unix: now_unix_s(),
+                })
+                kill_download_pid(kill_pid)
+                set_notice(mut s, "Download paused (partial file kept)", false)
+            }
+        }
+        .ResumeDownload { id } => {
+            if find_job_index(s.downloads.view_of(), id) is .Some(ix) {
+                let job = sarab.clone_download_job(s.downloads[ix])
+                start_youtube_download(mut s, job.id, job.max_height, job.title)
+            }
+        }
+        .CancelDownload { id } => {
+            if find_job_index(s.downloads.view_of(), id) is .Some(ix) {
+                let job = sarab.clone_download_job(s.downloads[ix])
+                let kill_pid = job.pid
+                upsert_download_job(mut s, sarab.DownloadJob {
+                    id: job.id.clone(),
+                    title: job.title,
+                    max_height: job.max_height,
+                    state: .Cancelled,
+                    pid: 0u64,
+                    pct_x10: 0u32,
+                    downloaded_str: "",
+                    total_str: "",
+                    speed_str: "",
+                    eta_str: "",
+                    error: "",
+                    updated_unix: now_unix_s(),
+                })
+                kill_download_pid(kill_pid)
+                cleanup_youtube_part_files(s, job.id)
+                set_notice(mut s, "Download cancelled", false)
+            }
+        }
+        .DismissDownload { id } => {
+            let kept: Vec<sarab.DownloadJob> = []
+            for i in 0..s.downloads.len() {
+                if s.downloads[i].id != id {
+                    kept.push(sarab.clone_download_job(s.downloads[i]))
+                }
+            }
+            s.downloads = kept
+            save_downloads_store(s)
+        }
+        .DeleteOfflineCopy { id } => {
+            if s.worker_online {
+                let _ok = send_control(s, .DropCache { id: id.clone() })
+            } else {
+                remove_quiet(sarab.youtube_video_path(s.data_dir, id))
+                cleanup_youtube_part_files(s, id)
+            }
+            let kept_dl: Vec<sarab.DownloadJob> = []
+            for i in 0..s.downloads.len() {
+                if s.downloads[i].id != id {
+                    kept_dl.push(sarab.clone_download_job(s.downloads[i]))
+                }
+            }
+            s.downloads = kept_dl
+            save_downloads_store(s)
+            // Optimistically update local cached list right away so UI reflects Stream mode immediately.
+            let next_cached: Vec<str> = []
+            for i in 0..s.cached_yt_ids.len() {
+                if s.cached_yt_ids[i] != id {
+                    next_cached.push(s.cached_yt_ids[i].clone())
+                }
+            }
+            s.cached_yt_ids = next_cached
+            set_notice(mut s, "Offline MP4 deleted · wallpaper stays as Live Stream", false)
+        }
+        .RemoveYouTube { id } => {
+            if find_job_index(s.downloads.view_of(), id) is .Some(ix) {
+                kill_download_pid(s.downloads[ix].pid)
+            }
+            let kept_dl: Vec<sarab.DownloadJob> = []
+            for i in 0..s.downloads.len() {
+                if s.downloads[i].id != id {
+                    kept_dl.push(sarab.clone_download_job(s.downloads[i]))
+                }
+            }
+            s.downloads = kept_dl
+            save_downloads_store(s)
+
+            let kept_yt: Vec<sarab.YouTubeEntry> = []
+            for y in s.library.youtube {
+                if y.id != id {
+                    kept_yt.push(sarab.YouTubeEntry {
+                        id: y.id.clone(),
+                        title: y.title.clone(),
+                        url: y.url.clone(),
+                        stream_url: y.stream_url.clone(),
+                        stream_expires_unix: y.stream_expires_unix,
+                        max_height: y.max_height,
+                        width: y.width,
+                        height: y.height,
+                        fps: y.fps,
+                    })
+                }
+            }
+            let _w = write_atomic_text(s.youtube_path, sarab.encode_youtube_list(kept_yt.view_of()))
+            if s.worker_online {
+                let _c = send_control(s, .DropCache { id: id.clone() })
+            }
+            remove_quiet(sarab.youtube_video_path(s.data_dir, id))
+            cleanup_youtube_part_files(s, id)
+            remove_quiet(sarab.youtube_thumb_path(s.data_dir, id))
+            let _c = scan_library(mut s)
+            if s.worker_online {
+                let _r = send_control(s, .Reload)
+            }
+            set_notice(mut s, "Removed YouTube wallpaper", false)
+        }
+        .ToggleDownloadsDrawer => {
+            s.show_downloads = !s.show_downloads
+        }
+        .CloseDownloadsDrawer => {
+            s.show_downloads = false
         }
         .TogglePauseFullscreen => {
             s.config.pause_fullscreen = !s.config.pause_fullscreen
@@ -615,7 +1138,7 @@ priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .ToggleWorker => {
             if s.worker_online {
                 let _ok = send_control(s, .Quit)
-                s.notice = "Stopping worker..."
+                set_notice(mut s, "Stopping worker...", false)
             } else {
                 start_worker_process(mut s)
             }
@@ -635,21 +1158,79 @@ priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
 }
 
 // ---------------------------------------------------------------------------
-// View
+// View Helpers & Components
 // ---------------------------------------------------------------------------
 
-priv fn draw_pill_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+priv fn draw_pill_btn(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color, border_col: ui.Color, h: f32, move msg: Msg) {
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center),
-        bg: .Some(if active { col_teal().with_alpha(0.16) } else { col_surface() }),
-        hover_bg: .Some(if active { col_teal().with_alpha(0.22) } else { col_surface_hover() }),
+        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center),
+        bg: .Some(bg),
+        hover_bg: .Some(bg.with_alpha(if bg.a < 0.5 { 0.28 } else { 0.92 })),
         border_w: 1.0,
-        border: .Some(if active { col_teal().with_alpha(0.60) } else { col_border() }),
-        color: .Some(if active { col_teal() } else { col_muted() }),
+        border: .Some(border_col),
+        color: .Some(fg),
         radius: 6.0,
-        pad: ui.Insets.xy(10.0, 5.0),
+        pad: ui.Insets.xy(10.0, 4.0),
     })
-    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, st, move msg)
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
+}
+
+priv fn draw_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let fg = if active { col_teal() } else { col_muted() }
+    let bg = if active { col_teal().with_alpha(0.15) } else { col_surface() }
+    let bd = if active { col_teal().with_alpha(0.55) } else { col_border() }
+    draw_pill_btn(mut v, key, label, fg, bg, bd, 28.0, move msg)
+}
+
+priv fn draw_solid_cta(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color, hover: ui.Color, fill_w: bool, h: f32, move msg: Msg) {
+    let w: ui.Sizing = if fill_w { .Fill } else { .Hug }
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
+        bg: .Some(bg),
+        hover_bg: .Some(hover),
+        color: .Some(fg),
+        radius: 7.0,
+        pad: ui.Insets.xy(13.0, 5.0),
+    })
+    v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
+}
+
+priv fn draw_progress_track(mut v: ui.View<Msg>, key: str, pct_x10: u32, accent: ui.Color, width_pt: f32) {
+    let clamped = if pct_x10 > 1000u32 { 1000u32 } else { pct_x10 }
+    let frac = clamped.to_f64() / 1000.0
+    let fill_w = (width_pt.to_f64() * frac).to_f32()
+    let safe_w = if clamped > 0u32 && fill_w < 6.0 { 6.0 } else { fill_w }
+    let track_st = v.style(ui.Style {
+        bg: .Some(col_well()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        corners: .Capsule,
+        clip_children: true,
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(accent),
+        corners: .Capsule,
+    })
+    v.row(key, ui.Box { style: track_st, w: .Fixed { pt: width_pt }, h: .Fixed { pt: 6.0 }, align: .Center }, |mut v| {
+        if clamped > 0u32 {
+            v.rect("fill", ui.Box { style: fill_st, w: .Fixed { pt: safe_w }, h: .Fixed { pt: 6.0 } })
+        }
+    })
+}
+
+priv fn draw_badge_chip(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+        bg: .Some(bg),
+        border_w: 1.0,
+        border: .Some(fg.with_alpha(0.40)),
+        color: .Some(fg),
+        radius: 5.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+        v.text("t", label, st)
+    })
 }
 
 priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
@@ -658,10 +1239,25 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
         border_w: 1.0,
         border: .Some(col_border()),
         radius: 10.0,
-        pad: ui.Insets.xy(16.0, 10.0),
+        pad: ui.Insets.xy(14.0, 9.0),
     })
-    v.row("topbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
+    let srch_id = v.scope_id().child("search_box")
+    let srch_st = v.style(ui.Style {
+        bg: .Some(col_well()),
+        color: .Some(col_text()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        focus_for: srch_id,
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+
+    let active_dl = count_active_downloads(s.downloads.view_of())
+    let dl_total = s.downloads.len()
+
+    v.row("topbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
             let title_st = v.style(ui.Style {
                 font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
                 color: .Some(col_text()),
@@ -672,6 +1268,10 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
                 (col_faint(), "Worker offline")
             } else if s.status.pause_flags != 0u32 {
                 (col_amber(), sarab.pause_label(s.status.pause_flags))
+            } else if s.status.wallpaper.starts_with("youtube:") {
+                let yid = s.status.wallpaper[8..].trim()
+                let is_off = contains_str(s.cached_yt_ids.view_of(), yid)
+                (col_teal(), if is_off { "Playing · ${s.status.title}" } else { "Live · ${s.status.title}" })
             } else {
                 (col_teal(), "Playing · ${s.status.title}")
             }
@@ -689,38 +1289,154 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
                 let st_text = v.style(ui.Style {
                     font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
                     color: .Some(dot_col),
+                    text_trim: .Cap,
                 })
                 v.text("label", status_txt, st_text)
             })
         })
 
-        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-            if s.notice.len() > 0u64 {
-                let note_st = v.style(ui.Style {
-                    font: ui.Font.sized(11.5, ui.FACE_REGULAR),
-                    color: .Some(col_teal()),
-                })
-                v.text("notice", s.notice, note_st)
+        v.row("search_wrap", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            v.text_field("search_box", "Search scenes, videos, or YouTube...", s.search_field, ui.FieldSpec { style: srch_st, w: .Fill, h: .Fixed { pt: 29.0 } }, |move c| Msg.SearchEdit { change: move c })
+            if s.search_field.value.len() > 0u64 {
+                ui.kit.button(mut v, "clr_search", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.ClearSearch)
             }
+        })
+
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
+            let dl_lbl = if active_dl > 0u64 {
+                "Downloads (${active_dl})"
+            } else if dl_total > 0u64 {
+                "Downloads (${dl_total})"
+            } else {
+                "Downloads"
+            }
+            let dl_fg = if s.show_downloads || active_dl > 0u64 { col_teal() } else { col_text() }
+            let dl_bg = if s.show_downloads || active_dl > 0u64 { col_teal().with_alpha(0.16) } else { col_card() }
+            let dl_bd = if s.show_downloads || active_dl > 0u64 { col_teal().with_alpha(0.55) } else { col_border() }
+            draw_pill_btn(mut v, "dl_drawer_btn", dl_lbl, dl_fg, dl_bg, dl_bd, 28.0, Msg.ToggleDownloadsDrawer)
+
             ui.kit.button(mut v, "next_btn", "Next", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.NextWallpaper)
             let pause_lbl = if s.config.user_paused { "Resume" } else { "Pause" }
             ui.kit.button(mut v, "pause_btn", pause_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.TogglePause)
-            let worker_lbl = if s.worker_online { "Stop worker" } else { "Start worker" }
             if s.worker_online {
-                ui.kit.button(mut v, "worker_btn", worker_lbl, ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, Msg.ToggleWorker)
+                ui.kit.button(mut v, "worker_btn", "Stop worker", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, Msg.ToggleWorker)
             } else {
-                let start_st = v.style(ui.Style {
-                    font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center),
-                    bg: .Some(col_teal()),
-                    hover_bg: .Some(ui.Color.from_rgb(0x5eead4u32, 1.0)),
-                    color: .Some(ui.Color.from_rgb(0x061316u32, 1.0)),
-                    radius: 6.0,
-                    pad: ui.Insets.xy(10.0, 4.0),
-                })
-                v.button_box("worker_btn", worker_lbl, .Hug, .Fixed { pt: 26.0 }, start_st, Msg.ToggleWorker)
+                draw_solid_cta(mut v, "worker_btn", "Start worker", col_on_teal(), col_teal(), col_teal_bright(), false, 28.0, Msg.ToggleWorker)
             }
         })
     })
+}
+
+priv fn draw_youtube_bar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_surface()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        radius: 9.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+    })
+    let fld_id = v.scope_id().child("yt_url")
+    let fld_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0),
+        radius: 6.0,
+        focus_for: fld_id,
+        bg: .Some(col_well()),
+        color: .Some(col_text()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    v.row("yt_bar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        v.text_field("yt_url", "Paste YouTube URL or video ID to stream live...", s.yt_field, ui.FieldSpec { style: fld_st, w: .Fill, h: .Fixed { pt: 31.0 } }, |move c| Msg.YtEdit { change: move c })
+        ui.kit.segments(mut v, "yt_q", ["1080p", "2K", "4K"], s.yt_height_ix, 150.0, .Dark, { ix => Msg.SetYtHeight { ix } })
+        let stream_lbl = if s.yt_resolving { "Resolving..." } else { "Stream Live" }
+        draw_solid_cta(mut v, "yt_stream", stream_lbl, col_on_teal(), col_teal(), col_teal_bright(), false, 31.0, Msg.StreamYouTube)
+        draw_pill_btn(mut v, "yt_dl_bar", "Download", col_text(), col_card(), col_border_hi(), 31.0, Msg.QueueDownloadFromBar)
+    })
+}
+
+priv fn find_banner_job(jobs: [sarab.DownloadJob]) -> Option<sarab.DownloadJob> {
+    for i in 0..jobs.len() {
+        if sarab.is_download_active(jobs[i].state) {
+            return .Some(sarab.clone_download_job(jobs[i]))
+        }
+    }
+    for i in 0..jobs.len() {
+        if jobs[i].state == .Paused {
+            return .Some(sarab.clone_download_job(jobs[i]))
+        }
+    }
+    .None
+}
+
+priv fn draw_transfer_banner(s: AppState, mut v: ui.View<Msg>) {
+    if find_banner_job(s.downloads.view_of()) is .Some(job) {
+        let is_paused = job.state == .Paused
+        let accent = if is_paused { col_amber() } else { col_teal() }
+        let strip_st = v.style(ui.Style {
+            bg: .Some(accent.with_alpha(0.08)),
+            border_w: 1.0,
+            border: .Some(accent.with_alpha(0.45)),
+            radius: 8.0,
+            pad: ui.Insets.xy(12.0, 8.0),
+        })
+        let t_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(col_text()), text_trim: .Cap })
+        let m_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(accent) })
+        let stats = if is_paused {
+            "Paused at ${format_pct(job.pct_x10)} · ${job.max_height}p"
+        } else if job.speed_str.len() > 0u64 {
+            "${format_pct(job.pct_x10)} · ${job.total_str} · ${job.speed_str} · ETA ${job.eta_str}"
+        } else {
+            "Starting ${job.max_height}p transfer..."
+        }
+        v.row("dl_banner", ui.Box { style: strip_st, w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.col("dl_info", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                v.row("dl_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.text("dl_title", job.title, t_st)
+                    v.text("dl_meta", stats, m_st)
+                })
+                draw_progress_track(mut v, "dl_prog", job.pct_x10, accent, 520.0)
+            })
+            v.row("dl_btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                if is_paused {
+                    draw_solid_cta(mut v, "b_resume", "Resume", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, Msg.ResumeDownload { id: job.id.clone() })
+                } else {
+                    draw_pill_btn(mut v, "b_pause", "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 26.0, Msg.PauseDownload { id: job.id.clone() })
+                }
+                draw_pill_btn(mut v, "b_cancel", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, Msg.CancelDownload { id: job.id.clone() })
+            })
+        })
+    }
+}
+
+priv fn card_status_chip(s: AppState, entry: sarab.Wallpaper, is_active: bool) -> (str, ui.Color, ui.Color) {
+    if entry.kind == .YouTube {
+        if find_job_index(s.downloads.view_of(), entry.key) is .Some(jix) {
+            let j = s.downloads[jix]
+            if j.state == .Downloading || j.state == .Queued {
+                return ("DL ${format_pct(j.pct_x10)}", col_teal(), col_teal().with_alpha(0.18))
+            }
+            if j.state == .Paused {
+                return ("PAUSED ${format_pct(j.pct_x10)}", col_amber(), col_amber().with_alpha(0.18))
+            }
+        }
+        let offline = contains_str(s.cached_yt_ids.view_of(), entry.key)
+        if offline {
+            return (if is_active { "OFFLINE · ACTIVE" } else { "OFFLINE MP4" }, col_teal(), col_teal().with_alpha(0.15))
+        }
+        return (if is_active { "LIVE · ACTIVE" } else { "LIVE STREAM" }, col_teal_bright(), col_teal().with_alpha(0.12))
+    }
+    let lbl = match entry.kind {
+        .Scene => if is_active { "SCENE · ACTIVE" } else { "SCENE" }
+        .Picture => if is_active { "PICTURE · ACTIVE" } else { "PICTURE" }
+        .Video => if is_active { "VIDEO · ACTIVE" } else { "GPU VIDEO" }
+        .YouTube => "YOUTUBE"
+    }
+    if is_active {
+        (lbl, col_teal(), col_teal().with_alpha(0.16))
+    } else {
+        (lbl, col_muted(), col_well())
+    }
 }
 
 priv fn draw_card(s: AppState, mut v: ui.View<Msg>, entry_ix: u64, entry: sarab.Wallpaper, active_id: view str) {
@@ -735,111 +1451,62 @@ priv fn draw_card(s: AppState, mut v: ui.View<Msg>, entry_ix: u64, entry: sarab.
         col_border()
     }
     let card_st = v.style(ui.Style {
-        bg: .Some(col_surface()),
-        hover_bg: .Some(col_surface_hover()),
+        bg: .Some(col_card()),
+        hover_bg: .Some(col_card_hover()),
         pressed_bg: .Some(col_well()),
         border_w: if is_active { 1.5 } else { 1.0 },
         border: .Some(border_col),
         hover_border: .Some(col_teal().with_alpha(0.85)),
         radius: 10.0,
-        pad: ui.Insets.all(10.0),
+        pad: ui.Insets.all(9.0),
     })
 
     let (thumb_img, failed) = entry_thumb_id(s, id)
     let title_st = v.style(ui.Style {
         font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
         color: .Some(col_text()),
-    })
-    let meta_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
-        color: .Some(if is_active { col_teal() } else { col_muted() }),
+        text_trim: .Cap,
     })
     let thumb_box_st = v.style(ui.Style {
         bg: .Some(col_well()),
+        gradient: .Some(ui.Gradient { from: col_surface(), to: col_well(), vertical: true }),
         radius: 7.0,
         clip_children: true,
     })
+    let (chip_lbl, chip_fg, chip_bg) = card_status_chip(s, entry, is_active)
 
     v.col_ix(entry_ix, ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
         v.on_click(Msg.SelectEntry { index: entry_ix })
-        v.col("frame", ui.Box { style: thumb_box_st, w: .Fixed { pt: 266.0 }, h: .Fixed { pt: 150.0 }, align: .Center, justify: .Center }, |mut v| {
+        v.col("frame", ui.Box { style: thumb_box_st, w: .Fill, h: .Fixed { pt: 170.0 }, align: .Center, justify: .Center }, |mut v| {
             if !thumb_img.is_none() {
-                v.image("img", ui.Size { w: 266.0, h: 150.0 }, thumb_img)
+                v.image("img", ui.Size { w: 302.0, h: 170.0 }, thumb_img)
             } else {
                 let badge_lbl = match entry.kind {
-                    .Video => "VIDEO · GPU"
-                    .YouTube => "YOUTUBE"
+                    .Video => "Extracting frame..."
+                    .YouTube => "YOUTUBE STREAM"
                     _ => if failed { "Cannot decode image" } else { "Rendering preview..." }
                 }
                 let ph_st = v.style(ui.Style {
-                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+                    font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
                     color: .Some(if entry.kind == .Video || entry.kind == .YouTube { col_teal() } else { col_faint() }),
                 })
                 v.text("ph", badge_lbl, ph_st)
                 if entry.kind == .Video {
-                    let sub_ph = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(col_muted()) })
+                    let sub_ph = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(col_muted()), text_trim: .Cap })
                     v.text("ph_sub", entry.key, sub_ph)
                 }
             }
         })
-        v.row("info", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.row("info", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
             v.text("title", entry.title, title_st)
-            let kind_lbl = match entry.kind {
-                .Scene => if is_active { "Scene · Active" } else { "Scene" }
-                .Picture => if is_active { "Picture · Active" } else { "Picture" }
-                .Video => if is_active { "Video · Active" } else { "Video" }
-                .YouTube => if is_active { "YouTube · Active" } else { "YouTube" }
-            }
-            v.text("meta", kind_lbl, meta_st)
+            draw_badge_chip(mut v, "chip", chip_lbl, chip_fg, chip_bg)
         })
     })
 }
 
-priv fn draw_youtube_bar(s: AppState, mut v: ui.View<Msg>) {
-    let bar_st = v.style(ui.Style {
-        bg: .Some(col_surface()),
-        border_w: 1.0,
-        border: .Some(col_border()),
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 8.0),
-    })
-    let fld_id = v.scope_id().child("yt_url")
-    let fld_st = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 6.0),
-        radius: 6.0,
-        focus_for: fld_id,
-        bg: .Some(col_well()),
-        color: .Some(col_text()),
-        border_w: 1.0,
-        border: .Some(col_border()),
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
-    })
-    v.row("yt_bar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-        v.text_field("yt_url", "YouTube URL or ID (1080p / 2K / 4K)", s.yt_field, ui.FieldSpec { style: fld_st, w: .Fill, h: .Fixed { pt: 30.0 } }, |move c| Msg.YtEdit { change: move c })
-        ui.kit.segments(mut v, "yt_q", ["1080p", "2K", "4K"], s.yt_height_ix, 148.0, .Dark, { ix => Msg.SetYtHeight { ix } })
-        let btn_lbl = if s.yt_busy { "Fetching..." } else { "Add YouTube" }
-        draw_teal_button_sm(mut v, "yt_add", btn_lbl, Msg.AddYouTube)
-    })
-}
-
-priv fn draw_teal_button_sm(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
-    let bg = ui.Color.from_rgb(0x14b8a6u32, 1.0)
-    let hover = ui.Color.from_rgb(0x2dd4bfu32, 1.0)
-    let fg = ui.Color.from_rgb(0x061316u32, 1.0)
-    let st = v.style(ui.Style {
-        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center),
-        bg: .Some(bg),
-        hover_bg: .Some(hover),
-        color: .Some(fg),
-        radius: 6.0,
-        pad: ui.Insets.xy(12.0, 4.0),
-    })
-    v.button_box(key, label, .Hug, .Fixed { pt: 30.0 }, st, move msg)
-}
-
 priv fn draw_library_pane(s: AppState, mut v: ui.View<Msg>) {
-    let (sc_count, pic_count, vid_count, yt_count) = count_by_kind(s.entries.view_of())
-    let total_count = sc_count + pic_count + vid_count + yt_count
+    let (sc_c, pic_c, vid_c, yt_c, off_c) = count_by_kind_and_offline(s.entries.view_of(), s.cached_yt_ids.view_of())
+    let total_c = sc_c + pic_c + vid_c + yt_c
     let active_id = if s.worker_online && s.status.wallpaper.len() > 0u64 {
         s.status.wallpaper
     } else {
@@ -855,13 +1522,34 @@ priv fn draw_library_pane(s: AppState, mut v: ui.View<Msg>) {
     })
 
     v.col("library_pane", ui.Box { style: pane_st, w: .Fill, h: .Fill, gap: 10.0 }, |mut v| {
+        draw_youtube_bar(s, mut v)
+
+        if s.notice.len() > 0u64 {
+            let nc = if s.notice_is_err { col_danger() } else { col_teal() }
+            let n_st = v.style(ui.Style {
+                bg: .Some(nc.with_alpha(0.10)),
+                border_w: 1.0,
+                border: .Some(nc.with_alpha(0.35)),
+                radius: 7.0,
+                pad: ui.Insets.xy(11.0, 6.0),
+                font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+                color: .Some(nc),
+            })
+            v.row("notice_bar", ui.Box { style: n_st, w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                v.text("nt", s.notice, n_st)
+            })
+        }
+
+        draw_transfer_banner(s, mut v)
+
         v.row("lib_header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
             v.row("tabs", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
-                draw_pill_tab(mut v, "tab_all", "All (${total_count})", s.active_tab == .All, Msg.SwitchTab { tab: .All })
-                draw_pill_tab(mut v, "tab_scenes", "Scenes (${sc_count})", s.active_tab == .Scenes, Msg.SwitchTab { tab: .Scenes })
-                draw_pill_tab(mut v, "tab_pics", "Pictures (${pic_count})", s.active_tab == .Pictures, Msg.SwitchTab { tab: .Pictures })
-                draw_pill_tab(mut v, "tab_vids", "Videos (${vid_count})", s.active_tab == .Videos, Msg.SwitchTab { tab: .Videos })
-                draw_pill_tab(mut v, "tab_yt", "YouTube (${yt_count})", s.active_tab == .YouTube, Msg.SwitchTab { tab: .YouTube })
+                draw_tab(mut v, "t_all", "All (${total_c})", s.active_tab == .All, Msg.SwitchTab { tab: .All })
+                draw_tab(mut v, "t_sc", "Scenes (${sc_c})", s.active_tab == .Scenes, Msg.SwitchTab { tab: .Scenes })
+                draw_tab(mut v, "t_pic", "Pictures (${pic_c})", s.active_tab == .Pictures, Msg.SwitchTab { tab: .Pictures })
+                draw_tab(mut v, "t_vid", "Videos (${vid_c})", s.active_tab == .Videos, Msg.SwitchTab { tab: .Videos })
+                draw_tab(mut v, "t_yt", "YouTube (${yt_c})", s.active_tab == .YouTube, Msg.SwitchTab { tab: .YouTube })
+                draw_tab(mut v, "t_off", "Offline (${off_c})", s.active_tab == .Offline, Msg.SwitchTab { tab: .Offline })
             })
             v.row("lib_tools", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
                 ui.kit.button(mut v, "open_pics", "Pictures", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.OpenPicturesFolder)
@@ -870,10 +1558,8 @@ priv fn draw_library_pane(s: AppState, mut v: ui.View<Msg>) {
             })
         })
 
-        draw_youtube_bar(s, mut v)
-
         v.scroll("lib_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-            let visible_ix = filter_entry_indices(s.entries.view_of(), s.active_tab)
+            let visible_ix = filter_entries(s.entries.view_of(), s.active_tab, s.search_field.value, s.cached_yt_ids.view_of())
             v.grid("lib_grid", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }], |mut v| {
                 for j in 0..visible_ix.len() {
                     let ix = visible_ix[j]
@@ -881,76 +1567,36 @@ priv fn draw_library_pane(s: AppState, mut v: ui.View<Msg>) {
                 }
             })
             if visible_ix.len() == 0u64 {
-                let empty_st = v.style(ui.Style {
-                    pad: ui.Insets.xy(16.0, 32.0),
-                    font: ui.Font.sized(13.0, ui.FACE_REGULAR),
-                    color: .Some(col_muted()),
-                })
-                let msg = match s.active_tab {
-                    .Videos => "No local videos found. Drop MP4, MKV, WebM, or MOV files into Videos\\Sarab (or Pictures\\Sarab) and click Refresh."
-                    .YouTube => "No YouTube wallpapers yet. Paste a YouTube link above (e.g. 2K 60fps video) and click Add YouTube."
-                    _ => "No items in this category yet. Drop images in Pictures\\Sarab or videos in Videos\\Sarab."
+                let empty_msg = if s.search_field.value.trim().len() > 0u64 {
+                    "No wallpapers match \"${s.search_field.value.trim()}\"."
+                } else {
+                    match s.active_tab {
+                        .Videos => "No local videos yet. Drop MP4, MKV, WebM, or MOV files in Videos\\Sarab."
+                        .YouTube => "No YouTube wallpapers yet. Paste a link above and click Stream Live."
+                        .Offline => "No offline items yet. Download a YouTube wallpaper or add local pictures/videos."
+                        _ => "No items in this category."
+                    }
                 }
-                v.text("empty", msg, empty_st)
+                ui.kit.empty_state(mut v, "empty", "[]", "Nothing here", empty_msg, "Refresh Library", .Dark, .Some(Msg.Rescan))
             }
         })
     })
 }
 
-priv fn draw_kv(mut v: ui.View<Msg>, key: str, label: str, val: str, mono: bool) {
-    let k_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(col_muted()) })
-    let v_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, if mono { ui.FACE_MONO } else { ui.FACE_MEDIUM }),
-        color: .Some(col_text()),
-    })
-    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-        v.text("k", label, k_st)
-        v.text("v", val, v_st)
-    })
-}
-
-priv fn draw_teal_button(mut v: ui.View<Msg>, key: str, label: str, fill_w: bool, move msg: Msg) {
-    let w: ui.Sizing = if fill_w { .Fill } else { .Hug }
-    let bg = ui.Color.from_rgb(0x14b8a6u32, 1.0)
-    let hover = ui.Color.from_rgb(0x2dd4bfu32, 1.0)
-    let pressed = ui.Color.from_rgb(0x0d9488u32, 1.0)
-    let fg = ui.Color.from_rgb(0x061316u32, 1.0)
-    let st = v.style(ui.Style {
-        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center),
-        bg: .Some(bg),
-        hover_bg: .Some(hover),
-        pressed_bg: .Some(pressed),
-        color: .Some(fg),
-        radius: 7.0,
-        pad: ui.Insets.xy(14.0, 6.0),
-    })
-    v.button_box(key, label, w, .Fixed { pt: 34.0 }, st, move msg)
-}
-
 priv fn draw_toggle_row(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg) {
     let row_st = v.style(ui.Style {
         bg: .Some(col_well()),
-        hover_bg: .Some(col_surface_hover()),
+        hover_bg: .Some(col_card_hover()),
         border_w: 1.0,
         border: .Some(col_border()),
         radius: 7.0,
         pad: ui.Insets.xy(10.0, 7.0),
     })
-    let lbl_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
-        color: .Some(col_text()),
-    })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(col_text()) })
     let track_bg = if checked { col_teal() } else { ui.Color.from_rgb(0x2c3647u32, 1.0) }
-    let track_st = v.style(ui.Style {
-        bg: .Some(track_bg),
-        corners: .Capsule,
-        pad: ui.Insets.all(2.0),
-    })
-    let knob_col = if checked { ui.Color.from_rgb(0x061316u32, 1.0) } else { col_text() }
-    let knob_st = v.style(ui.Style {
-        bg: .Some(knob_col),
-        corners: .Circle,
-    })
+    let track_st = v.style(ui.Style { bg: .Some(track_bg), corners: .Capsule, pad: ui.Insets.all(2.0) })
+    let knob_col = if checked { col_on_teal() } else { col_text() }
+    let knob_st = v.style(ui.Style { bg: .Some(knob_col), corners: .Circle })
     v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
         v.on_click(move msg)
         v.describe_switch(checked)
@@ -959,6 +1605,77 @@ priv fn draw_toggle_row(mut v: ui.View<Msg>, key: str, label: str, checked: bool
             v.decorative()
             v.rect("knob", ui.Box { style: knob_st, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
         })
+    })
+}
+
+priv fn draw_stat_tile(mut v: ui.View<Msg>, key: str, label: str, val: str, accent: ui.Color) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(col_well()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    let k_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(col_faint()) })
+    let v_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(accent), text_trim: .Cap })
+    v.col(key, ui.Box { style: tile_st, w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        v.text("k", label, k_st)
+        v.text("v", val, v_st)
+    })
+}
+
+priv fn draw_youtube_inspector_controls(s: AppState, mut v: ui.View<Msg>, yt_id: str) {
+    let offline = contains_str(s.cached_yt_ids.view_of(), yt_id)
+    let job_opt: Option<sarab.DownloadJob> = if find_job_index(s.downloads.view_of(), yt_id) is .Some(jix) {
+        .Some(sarab.clone_download_job(s.downloads[jix]))
+    } else {
+        .None
+    }
+
+    if job_opt is .Some(job) {
+        if sarab.is_download_active(job.state) || job.state == .Paused {
+            let is_paused = job.state == .Paused
+            let prog_st = v.style(ui.Style {
+                bg: .Some(col_well()),
+                border_w: 1.0,
+                border: .Some(col_border()),
+                radius: 8.0,
+                pad: ui.Insets.all(10.0),
+            })
+            let info_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(if is_paused { col_amber() } else { col_teal() }) })
+            let bar_col = if is_paused { col_amber() } else { col_teal() }
+            let txt = if is_paused {
+                "Paused · ${format_pct(job.pct_x10)} saved in .part"
+            } else if job.speed_str.len() > 0u64 {
+                "${format_pct(job.pct_x10)} · ${job.speed_str} · ETA ${job.eta_str}"
+            } else {
+                "Downloading ${job.max_height}p..."
+            }
+            v.col("yt_dl_box", ui.Box { style: prog_st, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                v.text("st", txt, info_st)
+                draw_progress_track(mut v, "p", job.pct_x10, bar_col, 304.0)
+                v.row("dl_ctl", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    if is_paused {
+                        draw_solid_cta(mut v, "res", "Resume", col_on_teal(), col_teal(), col_teal_bright(), true, 28.0, Msg.ResumeDownload { id: yt_id.clone() })
+                    } else {
+                        draw_pill_btn(mut v, "pau", "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 28.0, Msg.PauseDownload { id: yt_id.clone() })
+                    }
+                    draw_pill_btn(mut v, "can", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 28.0, Msg.CancelDownload { id: yt_id.clone() })
+                    draw_pill_btn(mut v, "rm", "Remove", col_muted(), col_card(), col_border(), 28.0, Msg.RemoveYouTube { id: yt_id.clone() })
+                })
+            })
+            return
+        }
+    }
+
+    v.row("yt_storage_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        if offline {
+            draw_pill_btn(mut v, "del_mp4", "Delete MP4 (Keep Stream)", col_amber(), col_amber().with_alpha(0.12), col_amber().with_alpha(0.45), 30.0, Msg.DeleteOfflineCopy { id: yt_id.clone() })
+        } else {
+            draw_pill_btn(mut v, "save_off", "Save Offline", col_text(), col_card(), col_border_hi(), 30.0, Msg.DownloadYouTube { id: yt_id.clone() })
+            draw_pill_btn(mut v, "ref_url", "Refresh Stream", col_muted(), col_well(), col_border(), 30.0, Msg.RefreshYouTubeStream { id: yt_id.clone() })
+        }
+        draw_pill_btn(mut v, "rm_yt", "Remove", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 30.0, Msg.RemoveYouTube { id: yt_id.clone() })
     })
 }
 
@@ -972,11 +1689,11 @@ priv fn draw_inspector_pane(s: AppState, mut v: ui.View<Msg>) {
     })
 
     let label_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(col_muted()) })
-    let head_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(col_text()) })
-    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(col_muted()) })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(col_text()), text_trim: .Cap })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(col_muted()), text_trim: .Cap })
     let div_st = v.style(ui.Style { bg: .Some(col_border()) })
 
-    v.col("inspector", ui.Box { style: pane_st, w: .Fixed { pt: 336.0 }, h: .Fill, gap: 8.0 }, |mut v| {
+    v.col("inspector", ui.Box { style: pane_st, w: .Fixed { pt: 356.0 }, h: .Fill, gap: 9.0 }, |mut v| {
         let preview_box_st = v.style(ui.Style {
             bg: .Some(col_well()),
             border_w: 1.0,
@@ -985,11 +1702,11 @@ priv fn draw_inspector_pane(s: AppState, mut v: ui.View<Msg>) {
             clip_children: true,
         })
         let (prev_img, _) = entry_thumb_id(s, s.selected_id)
-        v.col("preview_frame", ui.Box { style: preview_box_st, w: .Fixed { pt: 306.0 }, h: .Fixed { pt: 172.0 }, align: .Center, justify: .Center }, |mut v| {
+        v.col("preview_frame", ui.Box { style: preview_box_st, w: .Fixed { pt: 326.0 }, h: .Fixed { pt: 184.0 }, align: .Center, justify: .Center }, |mut v| {
             if !prev_img.is_none() {
-                v.image("preview_img", ui.Size { w: 306.0, h: 172.0 }, prev_img)
+                v.image("preview_img", ui.Size { w: 326.0, h: 184.0 }, prev_img)
             } else {
-                let ph = if s.selected_id.starts_with("video:") { "Local GPU Video" } else if s.selected_id.starts_with("youtube:") { "YouTube Video" } else { "Preview unavailable" }
+                let ph = if s.selected_id.starts_with("video:") { "Extracting video frame..." } else if s.selected_id.starts_with("youtube:") { "YouTube Live Stream" } else { "Preview unavailable" }
                 v.text("preview_none", ph, sub_st)
             }
         })
@@ -1004,45 +1721,147 @@ priv fn draw_inspector_pane(s: AppState, mut v: ui.View<Msg>) {
             v.text("sel_sub", sel_sub, sub_st)
         })
 
-        v.row("apply_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            let is_live = s.worker_online && s.status.wallpaper == s.selected_id
-            let apply_lbl = if is_live { "Active on desktop" } else { "Apply wallpaper" }
-            draw_teal_button(mut v, "apply_btn", apply_lbl, true, Msg.ApplySelected)
-            if s.selected_id.starts_with("youtube:") {
-                ui.kit.button(mut v, "rm_yt", "Remove", ui.kit.ButtonStyle { kind: .Danger, size: .Md }, .Dark, Msg.RemoveYouTube)
-            }
-        })
+        let is_live = s.worker_online && s.status.wallpaper == s.selected_id
+        let apply_lbl = if is_live { "Active on desktop" } else { "Apply wallpaper" }
+        draw_solid_cta(mut v, "apply_btn", apply_lbl, col_on_teal(), col_teal(), col_teal_bright(), true, 33.0, Msg.ApplySelected)
+
+        if s.selected_id.starts_with("youtube:") {
+            draw_youtube_inspector_controls(s, mut v, s.selected_id[8..].clone())
+        }
 
         v.rect("div1", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
 
-        v.col("quality_row", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+        v.col("quality_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
             v.text("q_lbl", "Scene render quality", label_st)
-            ui.kit.segments(mut v, "q_seg", ["Low", "Balanced", "High"], quality_index(s.config.quality), 306.0, .Dark, { ix => Msg.SetQuality { ix } })
+            ui.kit.segments(mut v, "q_seg", ["Low", "Balanced", "High"], quality_index(s.config.quality), 326.0, .Dark, { ix => Msg.SetQuality { ix } })
         })
 
-        v.col("fps_row", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
-            v.text("fps_lbl", "Scene frame rate (videos auto-match up to 60)", label_st)
-            ui.kit.segments(mut v, "fps_seg", ["15", "24", "30", "60"], fps_index(s.config.fps), 306.0, .Dark, { ix => Msg.SetFps { ix } })
+        v.col("fps_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            v.text("fps_lbl", "Scene frame rate (videos auto-match)", label_st)
+            ui.kit.segments(mut v, "fps_seg", ["15", "24", "30", "60"], fps_index(s.config.fps), 326.0, .Dark, { ix => Msg.SetFps { ix } })
         })
 
-        v.col("toggles", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+        v.col("toggles", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
             draw_toggle_row(mut v, "sw_fs", "Pause for fullscreen apps", s.config.pause_fullscreen, Msg.TogglePauseFullscreen)
             draw_toggle_row(mut v, "sw_bat", "Pause on battery saver", s.config.pause_battery, Msg.TogglePauseBattery)
         })
 
         v.rect("div2", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
 
-        v.col("telemetry", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-            v.text("t_lbl", "Worker telemetry", label_st)
+        v.col("telemetry", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+            v.text("t_lbl", "Engine telemetry", label_st)
             if s.worker_online {
-                draw_kv(mut v, "t_mem", "Memory (WS / Private)", "${format_mb(s.status.memory_bytes)} / ${format_mb(s.status.private_bytes)}", true)
-                draw_kv(mut v, "t_res", "Stream / Monitors", "${s.status.render_width}x${s.status.render_height} · ${s.status.fps} fps · ${s.status.monitors} mon", true)
-                draw_kv(mut v, "t_frame", "Frame time / Embed", "${format_frame_us(s.status.frame_us)} · ${s.status.embed}", true)
-                draw_kv(mut v, "t_up", "PID / Uptime", "${s.status.pid} · ${format_uptime(s.status.uptime_s)}", true)
+                v.row("tr1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    draw_stat_tile(mut v, "m_ram", "Memory (WS / Priv)", "${format_mb(s.status.memory_bytes)} / ${format_mb(s.status.private_bytes)}", col_text())
+                    draw_stat_tile(mut v, "m_out", "Output", "${s.status.render_width}x${s.status.render_height} · ${s.status.fps} fps", col_teal())
+                })
+                v.row("tr2", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    draw_stat_tile(mut v, "m_ft", "Frame / Embed", "${format_frame_us(s.status.frame_us)} · ${s.status.embed}", col_text())
+                    draw_stat_tile(mut v, "m_up", "PID / Uptime", "${s.status.pid} · ${format_uptime(s.status.uptime_s)}", col_muted())
+                })
             } else {
-                draw_kv(mut v, "t_off", "Worker state", "Not running", false)
-                draw_kv(mut v, "t_hint", "Videos folder", "%USERPROFILE%\\Videos\\Sarab", false)
+                draw_stat_tile(mut v, "m_off", "Worker state", "Offline — press Start worker to animate desktop", col_muted())
             }
+        })
+    })
+}
+
+priv fn draw_downloads_overlay(s: AppState, mut v: ui.View<Msg>) {
+    if !s.show_downloads {
+        return
+    }
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(col_scrim()),
+        overlay: true,
+        blocks_input: true,
+    })
+    let drawer_st = v.style(ui.Style {
+        bg: .Some(col_surface()),
+        border_w: 1.0,
+        border: .Some(col_border_hi()),
+        shadow_blur: 28.0,
+        shadow_alpha: 0.55,
+        radius: 12.0,
+        pad: ui.Insets.all(16.0),
+    })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(col_text()) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(col_muted()) })
+
+    v.row("dl_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(14.0) }, |mut v| {
+        v.col("dl_drawer", ui.Box { style: drawer_st, w: .Fixed { pt: 430.0 }, h: .Fill, gap: 12.0 }, |mut v| {
+            v.row("dl_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.col("dl_hdr_txt", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
+                    v.text("h", "Downloads & Offline Storage", head_st)
+                    v.text("s", "Pause keeps .part progress; Delete MP4 keeps Live Stream", sub_st)
+                })
+                ui.kit.button(mut v, "close_dl", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.CloseDownloadsDrawer)
+            })
+
+            v.scroll("dl_list_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                v.col("dl_list", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }, |mut v| {
+                    if s.downloads.len() == 0u64 {
+                        ui.kit.empty_state(mut v, "dl_empty", "[]", "No downloads yet", "YouTube links stream directly without filling your disk. Use Download or Save Offline anytime to keep a local copy.", "Close", .Dark, .Some(Msg.CloseDownloadsDrawer))
+                    } else {
+                        for i in 0..s.downloads.len() {
+                            let job = s.downloads[i]
+                            let j_col = match job.state {
+                                .Downloading | .Queued | .Done => col_teal()
+                                .Paused => col_amber()
+                                .Failed => col_danger()
+                                .Cancelled => col_faint()
+                            }
+                            let item_st = v.style(ui.Style {
+                                bg: .Some(col_card()),
+                                border_w: 1.0,
+                                border: .Some(col_border()),
+                                radius: 9.0,
+                                pad: ui.Insets.all(11.0),
+                            })
+                            let jt_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(col_text()), text_trim: .Cap })
+                            let jm_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(j_col), text_trim: .Cap })
+                            let meta = match job.state {
+                                .Downloading => "${format_pct(job.pct_x10)} · ${job.total_str} · ${job.speed_str} · ETA ${job.eta_str}"
+                                .Queued => "Starting ${job.max_height}p download..."
+                                .Paused => "Paused at ${format_pct(job.pct_x10)} · ${job.max_height}p"
+                                .Done => "Saved offline (${job.max_height}p · ${job.total_str})"
+                                .Failed => if job.error.len() > 0u64 { job.error } else { "Download failed" }
+                                .Cancelled => "Cancelled (returned to stream mode)"
+                            }
+                            v.col_ix(i, ui.Box { style: item_st, w: .Fill, h: .Hug, gap: 7.0 }, |mut v| {
+                                v.row("jh", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                                    v.text("jt", job.title, jt_st)
+                                    draw_badge_chip(mut v, "jb", sarab.download_state_label(job.state), j_col, j_col.with_alpha(0.14))
+                                })
+                                v.text("jm", meta, jm_st)
+                                if sarab.is_download_active(job.state) || job.state == .Paused {
+                                    draw_progress_track(mut v, "jp", job.pct_x10, j_col, 376.0)
+                                }
+                                v.row("j_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                    match job.state {
+                                        .Queued | .Downloading => {
+                                            draw_pill_btn(mut v, "jpause", "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 26.0, Msg.PauseDownload { id: job.id.clone() })
+                                            draw_pill_btn(mut v, "jcancel", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, Msg.CancelDownload { id: job.id.clone() })
+                                        }
+                                        .Paused => {
+                                            draw_solid_cta(mut v, "jres", "Resume", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, Msg.ResumeDownload { id: job.id.clone() })
+                                            draw_pill_btn(mut v, "jcan", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, Msg.CancelDownload { id: job.id.clone() })
+                                        }
+                                        .Done => {
+                                            draw_pill_btn(mut v, "jplay", "Apply", col_teal(), col_teal().with_alpha(0.14), col_teal().with_alpha(0.5), 26.0, Msg.RefreshYouTubeStream { id: job.id.clone() })
+                                            draw_pill_btn(mut v, "jdel", "Delete File", col_amber(), col_amber().with_alpha(0.12), col_amber().with_alpha(0.45), 26.0, Msg.DeleteOfflineCopy { id: job.id.clone() })
+                                            draw_pill_btn(mut v, "jdis", "Dismiss", col_muted(), col_well(), col_border(), 26.0, Msg.DismissDownload { id: job.id.clone() })
+                                        }
+                                        .Failed | .Cancelled => {
+                                            draw_solid_cta(mut v, "jret", "Retry", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, Msg.ResumeDownload { id: job.id.clone() })
+                                            draw_pill_btn(mut v, "jdis", "Dismiss", col_muted(), col_well(), col_border(), 26.0, Msg.DismissDownload { id: job.id.clone() })
+                                        }
+                                    }
+                                })
+                            })
+                        }
+                    }
+                })
+            })
         })
     })
 }
@@ -1055,7 +1874,11 @@ priv fn app_draw(s: AppState, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
         v.key(.Char { ch: 110u32 }, ui.Mods {}, Msg.NextWallpaper)
         v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.Rescan)
-        v.key(.Escape, ui.Mods {}, Msg.Quit)
+        if s.show_downloads {
+            v.key(.Escape, ui.Mods {}, Msg.CloseDownloadsDrawer)
+        } else {
+            v.key(.Escape, ui.Mods {}, Msg.Quit)
+        }
 
         draw_topbar(s, mut v)
 
@@ -1063,6 +1886,8 @@ priv fn app_draw(s: AppState, mut v: ui.View<Msg>) {
             draw_library_pane(s, mut v)
             draw_inspector_pane(s, mut v)
         })
+
+        draw_downloads_overlay(s, mut v)
     })
 }
 
@@ -1086,9 +1911,11 @@ priv fn run_manager() -> u8 needs { ui.WindowHost, std.sys.Host } {
     let data = sarab.data_dir(local)
     let pictures = sarab.pictures_dir(profile)
     let videos = sarab.videos_dir(profile)
+    let thumbs = sarab.thumbs_cache_dir(data)
     std.sys.Fs.make_dir_all(data) ?? ()
     std.sys.Fs.make_dir_all(pictures) ?? ()
     std.sys.Fs.make_dir_all(videos) ?? ()
+    std.sys.Fs.make_dir_all(thumbs) ?? ()
     std.sys.Fs.make_dir_all(sarab.youtube_cache_dir(data)) ?? ()
 
     let argv0 = match std.os.argv0_bytes() {
@@ -1101,39 +1928,51 @@ priv fn run_manager() -> u8 needs { ui.WindowHost, std.sys.Host } {
     let st_path = sarab.data_file(data, sarab.STATUS_FILE)
     let ctl_path = sarab.data_file(data, sarab.CONTROL_FILE)
     let yt_path = sarab.data_file(data, sarab.YOUTUBE_FILE)
-    let yt_job = sarab.data_file(data, "yt_job.txt")
-    let yt_script = sarab.data_file(data, "yt_fetch.ps1")
+    let dl_path = sarab.data_file(data, sarab.DOWNLOADS_FILE)
+    let stream_job = sarab.youtube_stream_job_file(data)
+    let stream_script = sarab.data_file(data, "yt_stream.ps1")
+    let dl_script = sarab.data_file(data, "yt_download.ps1")
 
     let state = AppState {
         exe_path: argv0,
         data_dir: data,
         pictures_dir: pictures,
         videos_dir: videos,
+        thumbs_dir: thumbs,
         config_path: cfg_path.clone(),
         selection_path: sel_path.clone(),
         status_path: st_path,
         control_path: ctl_path,
         youtube_path: yt_path,
-        yt_job_path: yt_job,
-        yt_script_path: yt_script,
+        downloads_path: dl_path.clone(),
+        yt_stream_job_path: stream_job,
+        yt_stream_script_path: stream_script,
+        yt_dl_script_path: dl_script,
         config: sarab.decode_config(read_text_or(cfg_path, "")),
         library: sarab.Library.new(),
         entries: Vec.new(),
+        cached_yt_ids: Vec.new(),
+        downloads: sarab.decode_downloads(read_text_or(dl_path, "")),
         thumbs: Vec.new(),
+        thumb_pending: Vec.new(),
         thumbs_dirty: true,
         selected_id: sarab.decode_selection(read_text_or(sel_path, "")),
         active_tab: .All,
-        status: sarab.Status.empty(),
-        worker_online: false,
+        search_field: ui.TextField {},
         yt_field: ui.TextField {},
         yt_height_ix: 1u64,
-        yt_busy: false,
+        yt_resolving: false,
+        show_downloads: false,
+        status: sarab.Status.empty(),
+        worker_online: false,
         notice: "",
+        notice_is_err: false,
         last_scan_ns: std.sys.Clock.now(),
     }
 
     let _scanned = scan_library(mut state)
     refresh_status(mut state)
+    poll_downloads_store(mut state)
     if state.worker_online && state.status.wallpaper.len() > 0u64 {
         state.selected_id = state.library.current_or_default(state.status.wallpaper)
     }
