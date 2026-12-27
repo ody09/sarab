@@ -44,20 +44,23 @@ jobs:
           "BLOOD_CC=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & blood --version
 
-      - name: Check, lint, and test
+      - name: Fetch packages, check, lint, and test
         shell: pwsh
         run: |
-          blood check
-          blood lint
-          blood test core
-          blood test manager
+          $ErrorActionPreference = "Stop"
+          blood pkg fetch; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood lint; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test core; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test manager; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build binaries
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          blood build worker -o out/sarab.exe
-          blood build manager -o out/sarab-manager.exe
+          blood build worker -o out/sarab.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood build manager -o out/sarab-manager.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
