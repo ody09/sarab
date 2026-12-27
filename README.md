@@ -1,101 +1,151 @@
+<div align="center">
+
 # Sarab (سراب)
 
-محرك خلفيات سطح مكتب فائق الخفة مكتوب بلغة **Blood** (`pre-alpha 0.0.25`) لنظام Windows 10/11، مصمم بأقل استهلاك عملي للذاكرة وبدون أي تشغيل مستمر لواجهة ثقيلة في الخلفية.
+**An ultra-lightweight desktop wallpaper engine for Windows 10/11, written in [Blood](https://github.com/anomalyco/blood).**
 
-An ultra-lightweight desktop wallpaper engine for Windows 10/11 written in **Blood** (`pre-alpha 0.0.25`), built around a tiny background worker (~8–11 MB private RAM) and a separate native manager GUI.
+~8.1 MB private RAM while animating behind your desktop icons. Zero Electron. Zero WebView2.
 
----
+[![Release](https://img.shields.io/github/v/release/ody09/sarab?display_name=tag&style=flat-square&color=2dd4bf)](https://github.com/ody09/sarab/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a?style=flat-square)](https://github.com/ody09/sarab/releases/latest)
+[![Language](https://img.shields.io/badge/language-Blood%200.0.25-e8605b?style=flat-square)](https://github.com/anomalyco/blood)
+[![Worker RAM](https://img.shields.io/badge/worker%20RAM-~8.1%20MB%20private-14b8a6?style=flat-square)](#measured-benchmarks)
+[![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](LICENSE)
 
-## نظرة عامة / Overview
+**English** · [العربية](docs/README.ar.md)
 
-يقسم سراب العمل إلى جزئين منفصلين تماماً للحفاظ على الذاكرة أثناء تشغيل الخلفية:
+[Download Latest Release](https://github.com/ody09/sarab/releases/latest) · [Features](#features) · [Benchmarks](#measured-benchmarks) · [Build from Source](#build-from-source) · [Roadmap](#limitations--roadmap)
 
-1. **العامل الخلفي (`sarab.exe` — `worker/`)**: عملية خفيفة بلا نافذة (`SUBSYSTEM:WINDOWS`) تتكامل مع Windows عبر طبقة C صغيرة (`worker/platform/win32_host.c`) لتثبيت سطح الرسم خلف أيقونات سطح المكتب (`Progman` / `WorkerW`)، وإدارة أيقونة شريط المهام (System Tray)، والإيقاف التلقائي عند تشغيل تطبيق بملء الشاشة أو وضع توفير البطارية أو قفل الجلسة.
-2. **مدير المكتبة والإعدادات (`sarab-manager.exe` — `manager/`)**: واجهة رسومية أصلية مبنية عبر مكتبة `pkg/ui` (D3D12 + DirectWrite) لتصفح المشاهد التوليدية والصور المحلية، معاينتها، تغيير الجودة ومعدل الإطارات، وتشغيل أو إيقاف العامل الخلفي — وعند إغلاقه لا يستهلك أي ذاكرة.
-3. **النواة المشتركة (`sarab` — `core/`)**: منطق نقي قابل للاختبار للمشاهد التوليدية (`aurora`, `dunes`, `nebula`)، وفهرس المكتبة، وبروتوكول الأوامر والحالة، والإعدادات.
+<br>
 
----
+<img src="assets/manager-preview.png" alt="Sarab Desktop Wallpaper Manager" width="880">
 
-## المشاهد التوليدية والخلفيات المدعومة / Supported Wallpapers
-
-| النوع | المعرف | الوصف |
-|---|---|---|
-| مشهد توليدي | `scene:aurora` (**Aurora Veil**) | أضواء شفق قطبي زمردية وبنفسجية متحركة فوق أفق قطبي |
-| مشهد توليدي | `scene:dunes` (**Dune Twilight**) | شمس صحراوية منخفضة تغيب خلف كثبان متدرجة |
-| مشهد توليدي | `scene:nebula` (**Nebula Drift**) | سحب سديمية بطيئة عبر فضاء عميق مرصع بالنجوم |
-| صور محلية | `picture:<name>` | صور ثابتة بصيغ `PNG`, `JPEG`, `WebP`, `BMP`, `GIF` (الإطار الأول) من مجلد `%USERPROFILE%\Pictures\Sarab` |
+</div>
 
 ---
 
-## استهلاك الذاكرة والأداء المقاس / Measured Memory & CPU
+## Why Sarab?
 
-القياسات التالية مأخوذة على شاشة `2560×1440` (`150%` DPI)، على Windows 11 x64 باستخدام أداة القياس الفعلية ضد `status.json`:
+Most modern wallpaper engines bundle a Chromium/WebView2 runtime or an entire game/media framework just to sit in the background. **Sarab** splits the background engine from the settings UI so your desktop stays fast and quiet:
 
-| الإعداد | المشهد | دقة الرسم الداخلية | FPS الفعلي | زمن الإطار | Working Set | Private Bytes |
-|---|---|---|---|---|---|---|
-| **Low @ 30 FPS** *(الافتراضي)* | `aurora` | `1280×720` | ~28.4 fps | 11–18 ms | ~16.4 MB | ~8.0–8.2 MB |
-| **Low @ 30 FPS** *(الافتراضي)* | `dunes` | `1280×720` | ~30.0 fps | ~7 ms | ~16.4 MB | ~8.0–8.2 MB |
-| **Low @ 30 FPS** *(الافتراضي)* | `nebula` | `1280×720` | ~28–32 fps | 8–19 ms | ~16.4 MB | ~8.0–8.2 MB |
-| **Balanced @ 30 FPS** | `aurora` | `1708×960` | ~29 fps | 12–27 ms | ~19.2 MB | ~10.9–11.1 MB |
-| **Balanced @ 30 FPS** | `nebula` | `1708×960` | ~28.6–30 fps | 14–32 ms | ~19.2 MB | ~10.9–11.1 MB |
-| **High @ 30 FPS** | `nebula` | `2560×1440` | ~13.6 fps | ~72 ms | — | — |
-
-> راجع [docs/benchmarks-and-limitations.md](docs/benchmarks-and-limitations.md) لتفاصيل المنهجية والقيود.
+1. **Background Worker (`sarab.exe`)** — A tiny headless-window Win32 process (`SUBSYSTEM:WINDOWS`) linked to a minimal C desktop shim (`worker/platform/win32_host.c`). It embeds behind `SHELLDLL_DefView`, renders deterministic Q15 procedural scenes or static images, manages the system tray, and runs in **~8.1 MB private RAM** (`~16.4 MB` working set) at `Low @ 30 FPS`.
+2. **Library & Settings Manager (`sarab-manager.exe`)** — A native GPU-accelerated Blood UI (`pkg/ui` over Direct3D 12 + DirectWrite) to browse scenes/pictures, preview thumbnails, adjust quality/FPS, and inspect live worker telemetry. When you close the manager window, it uses **0 MB RAM** while the worker keeps running.
+3. **Pure Core (`core/`)** — Tested, deterministic domain logic for scenes, library catalog, configuration, atomic IPC protocol, and pixel conversion.
 
 ---
 
-## القيود الحالية بشفافية / Honest Limitations
+## Built-in Procedural Scenes
 
-سراب مشروع مبني بلغة **Blood 0.0.25 (pre-alpha)** ويركز على البساطة وخفة الذاكرة؛ لذا فهو **لا يدعم حالياً**:
-- تشغيل الفيديو (`MP4` / `WebM`) أو صور `GIF` المتحركة (يعرض الإطار الأول فقط).
-- خلفيات الويب (`HTML/CSS/JS`) أو مشاهد `Live2D` أو حزم Steam Workshop (`.pkg`).
-- **الأغلفة البديلة لسطح المهام/سطح المكتب (Custom Desktop Shells)**: إذا كنت تشغل بديل سطح مكتب يرسم نافذة معتمة فوق `Progman` (مثل نافذة GPUI الكاملة في بعض أدوات إدارة سطح المكتب)، فسيبقى سراب مثبتاً خلف `SHELLDLL_DefView` بشكل سليم لكن الغلاف المعتم سيحجب رؤيته.
-- وضع الجودة `High` مع مشهد `nebula` ثقيل على المعالج (CPU software renderer)، لذا يوصى بالإبقاء على الوضع الافتراضي `Low` أو `Balanced`.
+| Aurora Veil (`scene:aurora`) | Dune Twilight (`scene:dunes`) | Nebula Drift (`scene:nebula`) |
+| :---: | :---: | :---: |
+| ![Aurora Veil](assets/promo-aurora.png) | ![Dune Twilight](assets/promo-dunes.png) | ![Nebula Drift](assets/promo-nebula.png) |
+| Emerald & violet curtains over a polar ridge | Desert sun sinking behind layered dunes | Violet & teal filaments drifting across deep space |
+
+Plus support for **local static pictures** (`PNG`, `JPEG`, `WebP`, `BMP`, and first-frame `GIF`) dropped into `%USERPROFILE%\Pictures\Sarab`.
 
 ---
 
-## البناء والتشغيل / Build, Test, and Run
+## Download & Quick Start (Windows 10/11 x64)
 
-### المتطلبات
+1. Download **`Sarab-v0.1.0-win64.zip`** from the [**Latest Release**](https://github.com/ody09/sarab/releases/latest).
+2. Extract the archive anywhere (e.g. `C:\Program Files\Sarab` or `Desktop\Sarab`).
+3. Run **`sarab-manager.exe`** to open the library, pick a scene or picture, and click **Start worker** (or run **`sarab.exe`** directly to start in the system tray).
+4. Drop your own `PNG` / `JPG` / `WebP` / `BMP` / `GIF` wallpapers into **`%USERPROFILE%\Pictures\Sarab`** and click **Refresh**.
+
+> **System Tray Controls:** Right-click the Sarab tray icon for *Next wallpaper*, *Pause wallpaper*, *Open Sarab library...*, *Start with Windows*, and *Exit Sarab*.
+
+---
+
+## Features
+
+- **Ultra-low memory footprint:** ~8.1 MB private RAM (`16.4 MB` working set) on default `Low @ 30 FPS`.
+- **Smart auto-pause:** Automatically pauses rendering when a fullscreen app is active, Windows battery saver is enabled, or your session is locked (`WTS` + desktop input probe).
+- **Per-monitor support & DPI awareness:** Per-monitor V2 DPI aware with independent scaled render buffers and Explorer-restart (`TaskbarCreated`) recovery.
+- **Zero-dependency portable binaries:** Only standard Windows system DLLs (`user32`, `gdi32`, `d3d12`, `dwrite`, `dwmapi`, `wtsapi32`, etc.).
+- **Hand-editable atomic IPC (`%LOCALAPPDATA%\Sarab`):** `config.json`, `selection.json`, `status.json`, and `control.txt`.
+
+---
+
+## Measured Benchmarks
+
+Measured on Windows 11 x64 (`2560×1440`, 150% DPI) via live `status.json` telemetry and Windows process counters:
+
+| Preset | Wallpaper | Render Size | Actual FPS | Frame Time | Working Set | Private RAM |
+|---|---|---:|---:|---:|---:|---:|
+| **Low @ 30 FPS** *(default)* | `scene:aurora` | `1280×720` | ~28.4 fps | 11–18 ms | ~16.4 MB | **~8.1 MB** |
+| **Low @ 30 FPS** *(default)* | `scene:dunes` | `1280×720` | ~30.0 fps | ~7 ms | ~16.4 MB | **~8.1 MB** |
+| **Low @ 30 FPS** *(default)* | `scene:nebula` | `1280×720` | ~28–32 fps | 8–19 ms | ~16.4 MB | **~8.1 MB** |
+| **Low @ 30 FPS** *(default)* | `picture:*.png/jpg` | `1280×720` | static | 0 ms idle | ~17.0 MB | **~8.1 MB** |
+| **Balanced @ 30 FPS** | `scene:aurora` | `1708×960` | ~29 fps | 12–27 ms | ~19.2 MB | **~11.0 MB** |
+| **High @ 60 FPS** | `scene:aurora` | `2560×1440` | ~16 fps | ~61 ms | ~27.4 MB | **~18.7 MB** |
+
+See [docs/benchmarks-and-limitations.md](docs/benchmarks-and-limitations.md) for full methodology and comparison notes.
+
+---
+
+## Architecture
+
+```text
+  sarab-manager.exe (pkg/ui + D3D12)          sarab.exe (Blood Worker + Win32 C Shim)
+  ┌────────────────────────────────┐          ┌─────────────────────────────────────┐
+  │  Browse scenes & pictures      │          │  Single-instance mutex              │
+  │  Preview & edit config         │──IPC──►  │  Progman / WorkerW desktop embed    │
+  │  Poll live telemetry           │◄─JSON──  │  Zero-alloc Q15 scene render loop   │
+  └────────────────────────────────┘          │  Tray menu, autostart & auto-pause  │
+     0 MB RAM when closed                     └─────────────────────────────────────┘
+                                                 ~8.1 MB private RAM while running
+```
+
+### Worker CLI
+
+```text
+sarab                                          Run the background wallpaper worker
+sarab --render <scene> <w> <h> <ms> <out.png>  Render one deterministic scene frame to PNG
+sarab --probe                                  Print desktop embedding & monitor diagnostics
+sarab --version                                Print version
+sarab --help                                   Print CLI usage
+```
+
+---
+
+## Build from Source
+
+### Prerequisites
 - **Windows 10/11 x64**
-- **Blood `0.0.25`+** في `PATH`
-- **LLVM / Clang 16+** (`$env:BLOOD_CC = "...\clang.exe"`) و **Windows SDK / MSVC Build Tools**
+- **[Blood `0.0.25`](https://github.com/anomalyco/blood/releases)** on `PATH`
+- **LLVM / Clang 16+** (`$env:BLOOD_CC = "...\clang.exe"`) + **MSVC Build Tools / Windows SDK**
 
-### الأوامر
+### Commands (PowerShell)
 
 ```powershell
-# اختبار جميع الحزم
+git clone https://github.com/ody09/sarab.git
+cd sarab
+
+# Run all checks, lint, and unit tests
+blood check
+blood lint
 blood test core
 blood test manager
 
-# الفحص والتدقيق
-blood check
-blood lint
-
-# بناء العامل الخلفي ومدير الواجهة
+# Build worker and manager binaries
 blood build worker -o dist/sarab.exe
 blood build manager -o dist/sarab-manager.exe
 ```
 
-### خيارات سطر الأوامر للعامل الخلفي (`sarab.exe`)
+---
 
-```text
-sarab                                          تشغيل العامل الخلفي (نسخة واحدة فقط)
-sarab --render <scene> <w> <h> <ms> <out.png>  تصيير إطار واحد إلى PNG
-sarab --probe                                  فحص نوافذ سطح المكتب والشاشات
-sarab --version                                عرض رقم الإصدار
-sarab --help                                   عرض المساعدة
-```
+## Limitations & Roadmap
 
-### ملفات البيانات والتحكم (`%LOCALAPPDATA%\Sarab`)
-- `config.json`: الإعدادات (`fps`, `quality`, `pause_fullscreen`, `pause_battery`, `user_paused`)
-- `selection.json`: الخلفية المختارة حالياً (`{"wallpaper": "scene:aurora"}`)
-- `status.json`: نبض الحالة والأداء والذاكرة (يُحدّث كل ~0.9 ثانية)
-- `control.txt`: أوامر التحكم الفورية (`set <id>`, `pause`, `resume`, `next`, `reload`, `quit`)
-- مجلد الصور: `%USERPROFILE%\Pictures\Sarab`
+We keep limitations transparent:
+- **Static pictures & procedural scenes only in `0.1.0`:** Video playback (`MP4`/`WebM`), animated GIFs, web/HTML wallpapers, Live2D, and Steam Workshop `.pkg` files are not supported yet.
+- **CPU software rendering:** High-resolution (`2560×1440` `High`) procedural scenes like `nebula` are CPU-intensive; the default `Low` or `Balanced` presets are recommended for daily use.
+- **Custom desktop shells:** If you run a third-party desktop shell that paints its own opaque full-screen cover window above `Progman`, Windows composites that opaque shell window over Sarab even though Sarab is correctly parented behind `SHELLDLL_DefView`.
+- **Planned next:** Hardware-decoded video wallpapers via native Windows Media Foundation + D3D11 (`mfplat` + `d3d11`, zero external DLLs) and GPU-accelerated procedural shaders.
 
 ---
 
-## الترخيص / License
+## Contributing & License
 
-MIT — راجع [LICENSE](LICENSE).
+Contributions, bug reports, and ideas are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+
+Licensed under the [MIT License](LICENSE).

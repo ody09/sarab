@@ -1,0 +1,12 @@
+name: Feature Request
+description: Suggest an improvement or new wallpaper capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature description
+      description: Describe the feature and how it fits Sarab's lightweight design.
+    validations:
+      required: true
