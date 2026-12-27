@@ -41,6 +41,7 @@ struct AppState {
     yt_field: ui.TextField
     yt_height_ix: u64
     yt_resolving: bool
+    yt_resolve_started_unix: u64
     show_downloads: bool
     status: sarab.Status
     worker_online: bool
@@ -64,6 +65,7 @@ enum Msg {
     SetYtHeight { ix: u64 }
     YtEdit { change: ui.FieldChange }
     StreamYouTube
+    CancelStreamResolve
     QueueDownloadFromBar
     DownloadYouTube { id: str }
     RefreshYouTubeStream { id: str }
@@ -323,8 +325,8 @@ priv fn ps_ensure_ytdlp_lines(mut s: str) {
 priv fn ps_thumb_download_lines(mut s: str) {
     s.push("  $$jpg = Join-Path $$cacheDir \"$$Id.jpg\"\r\n")
     s.push("  if (-not (Test-Path $$jpg)) {\r\n")
-    s.push("    try { Invoke-WebRequest -UseBasicParsing -Uri \"https://i.ytimg.com/vi/$$Id/maxresdefault.jpg\" -OutFile $$jpg } catch {\r\n")
-    s.push("      try { Invoke-WebRequest -UseBasicParsing -Uri \"https://i.ytimg.com/vi/$$Id/hqdefault.jpg\" -OutFile $$jpg } catch {}\r\n")
+    s.push("    try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 6 -Uri \"https://i.ytimg.com/vi/$$Id/maxresdefault.jpg\" -OutFile $$jpg } catch {\r\n")
+    s.push("      try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 6 -Uri \"https://i.ytimg.com/vi/$$Id/hqdefault.jpg\" -OutFile $$jpg } catch {}\r\n")
     s.push("    }\r\n")
     s.push("  }\r\n")
 }
@@ -345,13 +347,18 @@ priv fn yt_stream_script_text() -> str {
     let s: str = ""
     s.push("param([string]$$Id, [string]$$Fmt, [int]$$MaxH, [string]$$DataDir)\r\n")
     s.push("$$ErrorActionPreference = 'Stop'\r\n")
+    s.push("$$ProgressPreference = 'SilentlyContinue'\r\n")
     s.push("$$job = Join-Path $$DataDir 'yt_stream_job.txt'\r\n")
     s.push("try {\r\n")
     s.push("  Set-Content -NoNewline -Path $$job -Value \"resolving:$$Id\"\r\n")
     ps_ensure_ytdlp_lines(mut s)
     s.push("  $$watch = \"https://www.youtube.com/watch?v=$$Id\"\r\n")
-    s.push("  $$meta = & $$ytdlp --no-playlist --no-warnings -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>&1\r\n")
-    s.push("  if ($$LASTEXITCODE -ne 0) { throw \"yt-dlp stream lookup failed\" }\r\n")
+    s.push("  $$prevErr = $$ErrorActionPreference\r\n")
+    s.push("  $$ErrorActionPreference = 'Continue'\r\n")
+    s.push("  $$meta = & $$ytdlp --no-playlist --no-warnings -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>$$null\r\n")
+    s.push("  $$rc = $$LASTEXITCODE\r\n")
+    s.push("  $$ErrorActionPreference = $$prevErr\r\n")
+    s.push("  if ($$rc -ne 0) { throw \"yt-dlp stream lookup failed (code $$rc)\" }\r\n")
     s.push("  $$lines = ($$meta -join \"`n\") -split \"`r?`n\"\r\n")
     s.push("  $$title = if ($$lines.Length -ge 1 -and $$lines[0].Trim()) { $$lines[0].Trim() } else { $$Id }\r\n")
     s.push("  $$vw = 0; $$vh = 0; $$vfps = 0; $$streamUrl = ''\r\n")
@@ -385,6 +392,7 @@ priv fn yt_dl_script_text() -> str {
     let s: str = ""
     s.push("param([string]$$Id, [string]$$Title, [string]$$Fmt, [int]$$MaxH, [string]$$DataDir)\r\n")
     s.push("$$ErrorActionPreference = 'Stop'\r\n")
+    s.push("$$ProgressPreference = 'SilentlyContinue'\r\n")
     s.push("$$dlFile = Join-Path $$DataDir 'yt_downloads.json'\r\n")
     s.push("function Read-DlState([string]$$TargetId) {\r\n")
     s.push("  if (-not (Test-Path $$dlFile)) { return '' }\r\n")
@@ -406,12 +414,17 @@ priv fn yt_dl_script_text() -> str {
     s.push("  try { [System.IO.File]::WriteAllText($$tmp, $$json, [System.Text.UTF8Encoding]::new($$false)); Move-Item -Force $$tmp $$dlFile } catch {}\r\n")
     s.push("}\r\n")
     s.push("try {\r\n")
+    s.push("  Save-DlJob 'Queued' 0 0 '' '' '' '' ''\r\n")
     ps_ensure_ytdlp_lines(mut s)
     s.push("  $$watch = \"https://www.youtube.com/watch?v=$$Id\"\r\n")
     s.push("  if (-not $$Title -or $$Title -eq $$Id) {\r\n")
     s.push("    try {\r\n")
-    s.push("      $$meta = & $$ytdlp --no-playlist --no-warnings -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>&1\r\n")
-    s.push("      if ($$LASTEXITCODE -eq 0) {\r\n")
+    s.push("      $$prevErr = $$ErrorActionPreference\r\n")
+    s.push("      $$ErrorActionPreference = 'Continue'\r\n")
+    s.push("      $$meta = & $$ytdlp --no-playlist --no-warnings -f $$Fmt --print \"%(title)s`n%(width)s`n%(height)s`n%(fps)s`n%(url)s\" $$watch 2>$$null\r\n")
+    s.push("      $$rc = $$LASTEXITCODE\r\n")
+    s.push("      $$ErrorActionPreference = $$prevErr\r\n")
+    s.push("      if ($$rc -eq 0) {\r\n")
     s.push("        $$ls = ($$meta -join \"`n\") -split \"`r?`n\"\r\n")
     s.push("        if ($$ls.Length -ge 1 -and $$ls[0].Trim()) { $$Title = $$ls[0].Trim() }\r\n")
     s.push("        $$vw=0; $$vh=0; $$vfps=0; $$su=''\r\n")
@@ -429,6 +442,7 @@ priv fn yt_dl_script_text() -> str {
     s.push("      }\r\n")
     s.push("    } catch {}\r\n")
     s.push("  }\r\n")
+    s.push("  Save-DlJob 'Queued' 0 0 '' '' '' '' ''\r\n")
     ps_thumb_download_lines(mut s)
     s.push("  $$mp4 = Join-Path $$cacheDir \"$$Id.mp4\"\r\n")
     s.push("  $$part = Join-Path $$cacheDir \"$$Id.part.mp4\"\r\n")
@@ -498,7 +512,7 @@ priv fn find_youtube_entry(s: AppState, id: view str) -> Option<sarab.YouTubeEnt
     .None
 }
 
-priv fn start_youtube_stream(mut s: AppState, id: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn start_youtube_stream(mut s: AppState, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !write_atomic_text(s.yt_stream_script_path, yt_stream_script_text()) {
         set_notice(mut s, "Could not write stream helper script", true)
         return
@@ -518,9 +532,11 @@ priv fn start_youtube_stream(mut s: AppState, id: str) needs { std.sys.Fs, std.s
     ]
     if launch_detached("powershell.exe", args) {
         s.yt_resolving = true
-        set_notice(mut s, "Resolving ${h}p live stream...", false)
+        s.yt_resolve_started_unix = now_unix_s()
+        set_notice(mut s, "Resolving ${h}p live stream (usually 3-8s)...", false)
     } else {
         s.yt_resolving = false
+        s.yt_resolve_started_unix = 0u64
         set_notice(mut s, "Failed to start YouTube stream lookup", true)
     }
 }
@@ -612,19 +628,32 @@ priv fn kill_download_pid(pid: u64) needs { std.sys.Process } {
     }
 }
 
-priv fn poll_stream_job(mut s: AppState) needs { std.sys.Fs } {
+priv fn poll_stream_job(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
     if !path_exists(s.yt_stream_job_path) {
+        if s.yt_resolving && s.yt_resolve_started_unix > 0u64 && now_unix_s() > s.yt_resolve_started_unix + 45u64 {
+            s.yt_resolving = false
+            s.yt_resolve_started_unix = 0u64
+            set_notice(mut s, "Stream lookup timed out — try again", true)
+        }
         return
     }
     let txt = read_text_or(s.yt_stream_job_path, "").trim()
     if txt.starts_with("resolving:") {
-        s.yt_resolving = true
+        if s.yt_resolve_started_unix > 0u64 && now_unix_s() > s.yt_resolve_started_unix + 45u64 {
+            remove_quiet(s.yt_stream_job_path)
+            s.yt_resolving = false
+            s.yt_resolve_started_unix = 0u64
+            set_notice(mut s, "Stream lookup timed out — click Stream Live again", true)
+        } else {
+            s.yt_resolving = true
+        }
         return
     }
     if txt.starts_with("done:") {
         let id = txt[5..].clone()
         remove_quiet(s.yt_stream_job_path)
         s.yt_resolving = false
+        s.yt_resolve_started_unix = 0u64
         let _c = scan_library(mut s)
         s.thumbs_dirty = true
         if sarab.is_youtube_id(id) {
@@ -642,6 +671,7 @@ priv fn poll_stream_job(mut s: AppState) needs { std.sys.Fs } {
         let err = txt[6..].clone()
         remove_quiet(s.yt_stream_job_path)
         s.yt_resolving = false
+        s.yt_resolve_started_unix = 0u64
         set_notice(mut s, if err.len() > 0u64 { err } else { "Stream lookup failed" }, true)
     }
 }
@@ -662,7 +692,7 @@ priv fn poll_downloads_store(mut s: AppState) needs { std.sys.Fs, std.sys.Clock 
     let cur_done = 0u64
     for i in 0..parsed.len() {
         let j = parsed[i]
-        if sarab.is_download_active(j.state) && j.updated_unix > 0u64 && now > j.updated_unix + 20u64 {
+        if sarab.is_download_active(j.state) && j.updated_unix > 0u64 && now > j.updated_unix + 120u64 {
             parsed[i].state = if has_youtube_part_file(s, j.id) { .Paused } else { .Failed }
             parsed[i].pid = 0u64
             parsed[i].speed_str = ""
@@ -968,13 +998,19 @@ priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         }
         .StreamYouTube => {
             if s.yt_resolving {
-                set_notice(mut s, "Already resolving live stream...", false)
+                set_notice(mut s, "Resolving stream (click Cancel to abort)...", false)
             } else {
                 match sarab.parse_youtube_url(s.yt_field.value) {
                     .Some(id) => start_youtube_stream(mut s, id)
                     .None => set_notice(mut s, "Paste a valid YouTube link or 11-char ID", true)
                 }
             }
+        }
+        .CancelStreamResolve => {
+            remove_quiet(s.yt_stream_job_path)
+            s.yt_resolving = false
+            s.yt_resolve_started_unix = 0u64
+            set_notice(mut s, "Cancelled stream lookup", false)
         }
         .QueueDownloadFromBar => {
             match sarab.parse_youtube_url(s.yt_field.value) {
@@ -1351,7 +1387,11 @@ priv fn draw_youtube_bar(s: AppState, mut v: ui.View<Msg>) {
         ui.kit.segments(mut v, "yt_q", ["1080p", "2K", "4K"], s.yt_height_ix, 150.0, .Dark, { ix => Msg.SetYtHeight { ix } })
         let stream_lbl = if s.yt_resolving { "Resolving..." } else { "Stream Live" }
         draw_solid_cta(mut v, "yt_stream", stream_lbl, col_on_teal(), col_teal(), col_teal_bright(), false, 31.0, Msg.StreamYouTube)
-        draw_pill_btn(mut v, "yt_dl_bar", "Download", col_text(), col_card(), col_border_hi(), 31.0, Msg.QueueDownloadFromBar)
+        if s.yt_resolving {
+            draw_pill_btn(mut v, "yt_cancel_res", "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 31.0, Msg.CancelStreamResolve)
+        } else {
+            draw_pill_btn(mut v, "yt_dl_bar", "Download", col_text(), col_card(), col_border_hi(), 31.0, Msg.QueueDownloadFromBar)
+        }
     })
 }
 
@@ -1932,6 +1972,7 @@ priv fn run_manager() -> u8 needs { ui.WindowHost, std.sys.Host } {
     let stream_job = sarab.youtube_stream_job_file(data)
     let stream_script = sarab.data_file(data, "yt_stream.ps1")
     let dl_script = sarab.data_file(data, "yt_download.ps1")
+    remove_quiet(stream_job)
 
     let state = AppState {
         exe_path: argv0,
@@ -1962,6 +2003,7 @@ priv fn run_manager() -> u8 needs { ui.WindowHost, std.sys.Host } {
         yt_field: ui.TextField {},
         yt_height_ix: 1u64,
         yt_resolving: false,
+        yt_resolve_started_unix: 0u64,
         show_downloads: false,
         status: sarab.Status.empty(),
         worker_online: false,
