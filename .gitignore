@@ -1,0 +1,17 @@
+# Blood build/cache directories
+.blood/
+target/
+build/
+
+# MSVC / Clang debug & intermediate files
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Local test outputs & temporary screenshots
+sarab-desktop*.png
+sarab-window*.png
+sarab-reveal*.png
+sarab-painttest.png

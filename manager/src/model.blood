@@ -1,0 +1,190 @@
+/// Pure helpers for the Sarab manager: library filtering, telemetry formatting, thumbnail resampling, and sibling exe lookup.
+namespace sarab.manager
+
+@derive(Copy, Eq, Show)
+pub enum FilterTab {
+    All
+    Scenes
+    Pictures
+}
+
+pub const THUMB_W: u32 = 256u32
+pub const THUMB_H: u32 = 144u32
+
+pub const FPS_CHOICES: [u32; 4] = [15u32, 24u32, 30u32, 60u32]
+
+pub fn entry_matches_tab(e: sarab.Wallpaper, tab: FilterTab) -> bool {
+    match tab {
+        .All => true
+        .Scenes => e.kind == .Scene
+        .Pictures => e.kind == .Picture
+    }
+}
+
+pub fn filter_entry_indices(entries: [sarab.Wallpaper], tab: FilterTab) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..entries.len() {
+        if entry_matches_tab(entries[i], tab) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn count_by_kind(entries: [sarab.Wallpaper]) -> (u64, u64) {
+    let scenes: u64 = 0u64
+    let pics: u64 = 0u64
+    for i in 0..entries.len() {
+        match entries[i].kind {
+            .Scene => scenes += 1u64
+            .Picture => pics += 1u64
+        }
+    }
+    (scenes, pics)
+}
+
+pub fn quality_index(q: sarab.Quality) -> u64 {
+    match q {
+        .Low => 0u64
+        .Balanced => 1u64
+        .High => 2u64
+    }
+}
+
+pub fn quality_at(ix: u64) -> sarab.Quality {
+    if ix == 0u64 {
+        .Low
+    } else if ix == 2u64 {
+        .High
+    } else {
+        .Balanced
+    }
+}
+
+/// Closest preset index in `FPS_CHOICES` for a configured FPS value.
+pub fn fps_index(fps: u32) -> u64 {
+    let best_ix: u64 = 2u64
+    let best_dist: u64 = 1_000_000u64
+    for i in 0..4u64 {
+        let c = FPS_CHOICES[i]
+        let dist = if fps >= c { (fps - c).to_u64() } else { (c - fps).to_u64() }
+        if dist < best_dist {
+            best_dist = dist
+            best_ix = i
+        }
+    }
+    best_ix
+}
+
+pub fn fps_at(ix: u64) -> u32 {
+    if ix < 4u64 {
+        FPS_CHOICES[ix]
+    } else {
+        sarab.DEFAULT_FPS
+    }
+}
+
+/// Format bytes as one-decimal megabytes (MiB), e.g. `"16.4 MB"`.
+pub fn format_mb(bytes: u64) -> str {
+    let tenths = (bytes * 10u64 + 524_288u64) / 1_048_576u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac} MB"
+}
+
+/// Format microseconds as `"850 us"` or `"12.4 ms"`.
+pub fn format_frame_us(us: u64) -> str {
+    if us < 1000u64 {
+        return "${us} us"
+    }
+    let tenths = (us + 50u64) / 100u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac} ms"
+}
+
+/// Format uptime seconds cleanly (`45s`, `3m 12s`, `1h 05m`).
+pub fn format_uptime(secs: u64) -> str {
+    if secs < 60u64 {
+        return "${secs}s"
+    }
+    let mins = secs / 60u64
+    let rem_s = secs % 60u64
+    if mins < 60u64 {
+        return "${mins}m ${rem_s}s"
+    }
+    let hrs = mins / 60u64
+    let rem_m = mins % 60u64
+    "${hrs}h ${rem_m}m"
+}
+
+/// Resolve a sibling binary next to `argv0` when `argv0` includes a directory separator.
+pub fn sibling_exe_path(argv0: view str, name: view str) -> str {
+    let n = argv0.len()
+    let last_sep: i64 = -1i64
+    for i in 0..n {
+        let c = argv0.byte(i)
+        if c == 92u8 || c == 47u8 {
+            last_sep = i.to_i64()
+        }
+    }
+    if last_sep < 0i64 {
+        return name.to_owned()
+    }
+    let dir = argv0[0..last_sep.to_u64()]
+    sarab.join_path(dir, name)
+}
+
+/// Copy a center-cropped `dst_w` x `dst_h` RGBA rectangle out of `src` (`src_w` x `src_h`).
+pub fn copy_rgba_crop(src: [u8], src_w: u64, crop_x: u64, crop_y: u64, dst_w: u64, dst_h: u64, mut out: [u8]) {
+    let row_bytes = dst_w * 4u64
+    for y in 0..dst_h {
+        let sy = crop_y + y
+        let src_off = (sy * src_w + crop_x) * 4u64
+        let dst_off = y * row_bytes
+        for b in 0..row_bytes {
+            out[dst_off + b] = src[src_off + b]
+        }
+    }
+}
+
+/// Resample and center-crop `img` to `dst_w` x `dst_h` straight RGBA bytes for UI upload.
+pub fn thumbnail_rgba_from_image(img: image.Image, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let total = dst_w.to_u64() * dst_h.to_u64() * 4u64
+    let out = Vec.filled(total, 0u8)
+    if img.w == 0u32 || img.h == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return out
+    }
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let wider = sw * dh >= dw * sh
+    let tw = if wider { std.num.max((sw * dh + sh / 2u64) / sh, dw) } else { dw }
+    let th = if wider { dh } else { std.num.max((sh * dw + sw / 2u64) / sw, dh) }
+    let crop_x = (tw - dw) / 2u64
+    let crop_y = (th - dh) / 2u64
+    let out_view = out.view_of_mut()
+    if tw == sw && th == sh {
+        copy_rgba_crop(img.pixels.view_of(), sw, crop_x, crop_y, dw, dh, mut out_view)
+        return out
+    }
+    match try image.resample(img, tw.to_u32(), th.to_u32(), .Bilinear) {
+        .Ok(scaled) => {
+            copy_rgba_crop(scaled.pixels.view_of(), tw, crop_x, crop_y, dw, dh, mut out_view)
+        }
+        .Err(_) => {}
+    }
+    out
+}
+
+/// Render a built-in procedural scene thumbnail as straight RGBA bytes.
+pub fn thumbnail_rgba_from_scene(key: view str, w: u32, h: u32, t_ms: u64) -> Vec<u8> {
+    let bgra = sarab.alloc_frame(w, h)
+    let scratch = sarab.alloc_scratch(w, h)
+    let _ok = sarab.render_scene_vec(key, mut bgra, w, h, t_ms, mut scratch)
+    let rgba = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    let rgba_view = rgba.view_of_mut()
+    let _conv = sarab.bgra_to_rgba(bgra.view_of(), mut rgba_view)
+    rgba
+}

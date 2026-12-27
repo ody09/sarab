@@ -1,6 +1,831 @@
+/// Sarab desktop manager: native Blood GUI to browse scenes/pictures, apply wallpapers, tune quality/FPS, and start/stop the worker.
 namespace sarab.manager
 
-pub fn main() -> u8 {
-    std.sys.Stdio.write_out("sarab manager\n").ok()
+priv const POLL_MS: i64 = 350i64
+priv const SCAN_MS: i64 = 3000i64
+priv const MAX_PICTURE_BYTES: u64 = 80_000_000u64
+
+struct ThumbSlot {
+    id: str
+    img: ui.ImageId
+    failed: bool
+}
+
+struct AppState {
+    exe_path: str
+    data_dir: str
+    pictures_dir: str
+    config_path: str
+    selection_path: str
+    status_path: str
+    control_path: str
+    config: sarab.Config
+    library: sarab.Library
+    entries: Vec<sarab.Wallpaper>
+    thumbs: Vec<ThumbSlot>
+    thumbs_dirty: bool
+    selected_id: str
+    active_tab: FilterTab
+    status: sarab.Status
+    worker_online: bool
+    notice: str
+    last_scan_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+enum Msg {
+    Poll
+    Rescan
+    SwitchTab { tab: FilterTab }
+    SelectEntry { index: u64 }
+    ApplySelected
+    NextWallpaper
+    TogglePause
+    SetQuality { ix: u64 }
+    SetFps { ix: u64 }
+    TogglePauseFullscreen
+    TogglePauseBattery
+    ToggleWorker
+    OpenPicturesFolder
+    Quit
+}
+
+// ---------------------------------------------------------------------------
+// Palette (Deep Nocturne Slate + Glacial Teal + Twilight Amber)
+// ---------------------------------------------------------------------------
+
+priv fn col_canvas() -> ui.Color { ui.Color.from_rgb(0x0b0f14u32, 1.0) }
+priv fn col_surface() -> ui.Color { ui.Color.from_rgb(0x131922u32, 1.0) }
+priv fn col_surface_hover() -> ui.Color { ui.Color.from_rgb(0x19212du32, 1.0) }
+priv fn col_well() -> ui.Color { ui.Color.from_rgb(0x0e131au32, 1.0) }
+priv fn col_border() -> ui.Color { ui.Color.from_rgb(0x232c3bu32, 1.0) }
+priv fn col_text() -> ui.Color { ui.Color.from_rgb(0xe6edf5u32, 1.0) }
+priv fn col_muted() -> ui.Color { ui.Color.from_rgb(0x8d99aau32, 1.0) }
+priv fn col_faint() -> ui.Color { ui.Color.from_rgb(0x5d6776u32, 1.0) }
+priv fn col_teal() -> ui.Color { ui.Color.from_rgb(0x2dd4bfu32, 1.0) }
+priv fn col_amber() -> ui.Color { ui.Color.from_rgb(0xf59e0bu32, 1.0) }
+priv fn col_red() -> ui.Color { ui.Color.from_rgb(0xf87171u32, 1.0) }
+
+// ---------------------------------------------------------------------------
+// Filesystem, IPC and process helpers
+// ---------------------------------------------------------------------------
+
+priv fn now_unix_s() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+priv fn read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? fallback
+}
+
+priv fn write_atomic_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    match try std.sys.Fs.write_atomic(path, bytes) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn send_control(s: AppState, move cmd: sarab.Command) -> bool needs { std.sys.Fs } {
+    write_atomic_text(s.control_path, sarab.encode_command(cmd))
+}
+
+priv fn save_config_and_reload(s: AppState) needs { std.sys.Fs } {
+    let _w = write_atomic_text(s.config_path, sarab.encode_config(s.config))
+    if s.worker_online {
+        let _c = send_control(s, .Reload)
+    }
+}
+
+priv fn scan_library(mut s: AppState) -> bool needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    match try std.sys.Fs.list(s.pictures_dir) {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind == .File && sarab.is_picture_name(e.name) {
+                    names.push(e.name.clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let fresh = sarab.Library.from_names(names)
+    let same = fresh.pictures.len() == s.library.pictures.len()
+    if same {
+        for i in 0..fresh.pictures.len() {
+            if fresh.pictures[i] != s.library.pictures[i] {
+                same = false
+            }
+        }
+    }
+    if !same || s.entries.len() == 0u64 {
+        s.library = fresh
+        s.entries = s.library.entries()
+        s.selected_id = s.library.current_or_default(s.selected_id)
+        s.thumbs_dirty = true
+        return true
+    }
+    false
+}
+
+priv fn refresh_status(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    let text = read_text_or(s.status_path, "")
+    if text.len() > 0u64 {
+        if sarab.decode_status(text) is .Some(st) {
+            let online = sarab.status_is_fresh(st, now_unix_s(), 5u64)
+            s.status = st
+            s.worker_online = online
+            if online {
+                s.config.user_paused = s.status.user_paused
+            }
+            return
+        }
+    }
+    s.worker_online = false
+    s.status.running = false
+}
+
+priv fn launch_detached(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        .Ok(child) => {
+            let det = std.sys.IoChild.detach(move child)
+            match move det {
+                .Ok(_) => true,
+                .Err(std.sys.IoDetachError { child: rem, error: _ }) => {
+                    std.sys.IoChild.abort(move rem)
+                    false
+                }
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn start_worker_process(mut s: AppState) needs { std.sys.Process } {
+    let worker_bin = sibling_exe_path(s.exe_path, "sarab.exe")
+    let ok = launch_detached(worker_bin, [])
+    if !ok {
+        let fallback_ok = launch_detached("dist\\sarab.exe", [])
+        if !fallback_ok {
+            s.notice = "Could not launch sarab.exe next to manager"
+            return
+        }
+    }
+    s.notice = "Starting Sarab worker..."
+}
+
+priv fn find_thumb(thumbs: [ThumbSlot], id: view str) -> Option<u64> {
+    for i in 0..thumbs.len() {
+        if thumbs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn build_entry_thumb(s: AppState, entry: sarab.Wallpaper, mut sh: ui.Window) -> ThumbSlot needs { ui.WindowHost, std.sys.Fs } {
+    let id = entry.id()
+    match entry.kind {
+        .Scene => {
+            let rgba = thumbnail_rgba_from_scene(entry.key, THUMB_W, THUMB_H, 1800u64)
+            let img = sh.upload_image(rgba.view_of(), THUMB_W.to_u64(), THUMB_H.to_u64())
+            ThumbSlot { id, img, failed: img.is_none() }
+        }
+        .Picture => {
+            let path = sarab.picture_path(s.pictures_dir, entry.key)
+            let bytes = match try std.sys.Fs.read_regular_bounded(path, MAX_PICTURE_BYTES) {
+                .Ok(b) => b,
+                .Err(_) => return ThumbSlot { id, img: ui.ImageId.none(), failed: true },
+            }
+            let decoded = match try image.decode(bytes.view_of(), image.Caps.default()) {
+                .Ok(d) => d,
+                .Err(_) => return ThumbSlot { id, img: ui.ImageId.none(), failed: true },
+            }
+            let rgba = thumbnail_rgba_from_image(decoded, THUMB_W, THUMB_H)
+            let img = sh.upload_image(rgba.view_of(), THUMB_W.to_u64(), THUMB_H.to_u64())
+            ThumbSlot { id, img, failed: img.is_none() }
+        }
+    }
+}
+
+priv fn sync_thumbnails(mut s: AppState, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if !s.thumbs_dirty {
+        return false
+    }
+    let next_thumbs: Vec<ThumbSlot> = []
+    for i in 0..s.thumbs.len() {
+        let old = s.thumbs[i]
+        let keep = s.library.contains(old.id)
+        if !keep && !old.img.is_none() {
+            sh.release_image(old.img)
+        }
+    }
+    for i in 0..s.entries.len() {
+        let entry = s.entries[i]
+        let id = entry.id()
+        if find_thumb(s.thumbs.view_of(), id) is .Some(old_ix) {
+            let prev = s.thumbs[old_ix]
+            next_thumbs.push(ThumbSlot { id: prev.id.clone(), img: prev.img, failed: prev.failed })
+        } else {
+            next_thumbs.push(build_entry_thumb(s, entry, mut sh))
+        }
+    }
+    s.thumbs = next_thumbs
+    s.thumbs_dirty = false
+    true
+}
+
+priv fn entry_thumb_id(s: AppState, id: view str) -> (ui.ImageId, bool) {
+    if find_thumb(s.thumbs.view_of(), id) is .Some(ix) {
+        let slot = s.thumbs[ix]
+        (slot.img, slot.failed)
+    } else {
+        (ui.ImageId.none(), false)
+    }
+}
+
+priv fn entry_subtitle(e: sarab.Wallpaper) -> str {
+    match e.kind {
+        .Scene => {
+            if sarab.scene_info(e.key) is .Some(info) {
+                info.subtitle
+            } else {
+                "Procedural shader scene"
+            }
+        }
+        .Picture => "Static picture · ${e.key}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update & Shell
+// ---------------------------------------------------------------------------
+
+priv fn apply_wallpaper_id(mut s: AppState, id: str) needs { std.sys.Fs } {
+    let valid_id = s.library.current_or_default(id)
+    s.selected_id = valid_id.clone()
+    let _sel = write_atomic_text(s.selection_path, sarab.encode_selection(valid_id))
+    if s.worker_online {
+        if send_control(s, .Set { wallpaper: valid_id }) {
+            s.notice = ""
+        } else {
+            s.notice = "Failed to send command to worker"
+        }
+    } else {
+        s.notice = "Saved selection (worker offline)"
+    }
+}
+
+priv fn app_shell(_s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(1020.0, 720.0),
+            min: .Some(ui.app.Size.new(880.0, 620.0)),
+            close: .Close,
+        },
+        theme: .Dark,
+    }
+    sh.window_with(ui.app.MAIN, "Sarab — Desktop Wallpaper Manager", spec)
+    sh.every("poll", std.time.millis(POLL_MS), Msg.Poll)
+}
+
+priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move msg {
+        .Poll => {
+            refresh_status(mut s)
+            let now = std.sys.Clock.now()
+            if now - s.last_scan_ns >= SCAN_MS.to_u64() * 1_000_000u64 {
+                s.last_scan_ns = now
+                let _changed = scan_library(mut s)
+            }
+        }
+        .Rescan => {
+            s.last_scan_ns = std.sys.Clock.now()
+            let _changed = scan_library(mut s)
+            if s.worker_online {
+                let _c = send_control(s, .Reload)
+            }
+            s.notice = "Library refreshed"
+        }
+        .SwitchTab { tab } => {
+            s.active_tab = tab
+        }
+        .SelectEntry { index } => {
+            if index < s.entries.len() {
+                let id = s.entries[index].id()
+                apply_wallpaper_id(mut s, id)
+            }
+        }
+        .ApplySelected => {
+            let id = s.selected_id.clone()
+            apply_wallpaper_id(mut s, id)
+        }
+        .NextWallpaper => {
+            let cur = if s.worker_online && s.status.wallpaper.len() > 0u64 {
+                s.status.wallpaper.clone()
+            } else {
+                s.selected_id.clone()
+            }
+            let nid = s.library.next_id(cur)
+            apply_wallpaper_id(mut s, nid)
+        }
+        .TogglePause => {
+            let next_paused = !s.config.user_paused
+            s.config.user_paused = next_paused
+            if s.worker_online {
+                let cmd = if next_paused { sarab.Command.Pause } else { sarab.Command.Resume }
+                let _ok = send_control(s, cmd)
+            } else {
+                let _w = write_atomic_text(s.config_path, sarab.encode_config(s.config))
+            }
+        }
+        .SetQuality { ix } => {
+            s.config.quality = quality_at(ix)
+            save_config_and_reload(s)
+        }
+        .SetFps { ix } => {
+            s.config.fps = fps_at(ix)
+            save_config_and_reload(s)
+        }
+        .TogglePauseFullscreen => {
+            s.config.pause_fullscreen = !s.config.pause_fullscreen
+            save_config_and_reload(s)
+        }
+        .TogglePauseBattery => {
+            s.config.pause_battery = !s.config.pause_battery
+            save_config_and_reload(s)
+        }
+        .ToggleWorker => {
+            if s.worker_online {
+                let _ok = send_control(s, .Quit)
+                s.notice = "Stopping worker..."
+            } else {
+                start_worker_process(mut s)
+            }
+        }
+        .OpenPicturesFolder => {
+            std.sys.Fs.make_dir_all(s.pictures_dir) ?? ()
+            let _ok = launch_detached("explorer.exe", [s.pictures_dir.clone()])
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------
+
+priv fn draw_pill_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center),
+        bg: .Some(if active { col_teal().with_alpha(0.16) } else { col_surface() }),
+        hover_bg: .Some(if active { col_teal().with_alpha(0.22) } else { col_surface_hover() }),
+        border_w: 1.0,
+        border: .Some(if active { col_teal().with_alpha(0.60) } else { col_border() }),
+        color: .Some(if active { col_teal() } else { col_muted() }),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 5.0),
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, st, move msg)
+}
+
+priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_surface()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        radius: 10.0,
+        pad: ui.Insets.xy(16.0, 10.0),
+    })
+    v.row("topbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
+                color: .Some(col_text()),
+            })
+            v.text("app_name", "Sarab", title_st)
+
+            let (dot_col, status_txt) = if !s.worker_online {
+                (col_faint(), "Worker offline")
+            } else if s.status.pause_flags != 0u32 {
+                (col_amber(), sarab.pause_label(s.status.pause_flags))
+            } else {
+                (col_teal(), "Playing · ${s.status.title}")
+            }
+
+            let pill_st = v.style(ui.Style {
+                bg: .Some(dot_col.with_alpha(0.12)),
+                border_w: 1.0,
+                border: .Some(dot_col.with_alpha(0.35)),
+                radius: 12.0,
+                pad: ui.Insets.xy(10.0, 4.0),
+            })
+            v.row("status_pill", ui.Box { style: pill_st, w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+                v.rect("dot", ui.Box { style: dot_st, w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
+                let st_text = v.style(ui.Style {
+                    font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+                    color: .Some(dot_col),
+                })
+                v.text("label", status_txt, st_text)
+            })
+        })
+
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            if s.notice.len() > 0u64 {
+                let note_st = v.style(ui.Style {
+                    font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+                    color: .Some(col_muted()),
+                })
+                v.text("notice", s.notice, note_st)
+            }
+            ui.kit.button(mut v, "next_btn", "Next", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.NextWallpaper)
+            let pause_lbl = if s.config.user_paused { "Resume" } else { "Pause" }
+            ui.kit.button(mut v, "pause_btn", pause_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.TogglePause)
+            let worker_lbl = if s.worker_online { "Stop worker" } else { "Start worker" }
+            if s.worker_online {
+                ui.kit.button(mut v, "worker_btn", worker_lbl, ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, Msg.ToggleWorker)
+            } else {
+                let start_st = v.style(ui.Style {
+                    font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center),
+                    bg: .Some(col_teal()),
+                    hover_bg: .Some(ui.Color.from_rgb(0x5eead4u32, 1.0)),
+                    color: .Some(ui.Color.from_rgb(0x061316u32, 1.0)),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(10.0, 4.0),
+                })
+                v.button_box("worker_btn", worker_lbl, .Hug, .Fixed { pt: 26.0 }, start_st, Msg.ToggleWorker)
+            }
+        })
+    })
+}
+
+priv fn draw_card(s: AppState, mut v: ui.View<Msg>, entry_ix: u64, entry: sarab.Wallpaper, active_id: view str) {
+    let id = entry.id()
+    let is_active = id == active_id
+    let is_selected = id == s.selected_id
+    let border_col = if is_active {
+        col_teal()
+    } else if is_selected {
+        col_teal().with_alpha(0.55)
+    } else {
+        col_border()
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_surface()),
+        hover_bg: .Some(col_surface_hover()),
+        pressed_bg: .Some(col_well()),
+        border_w: if is_active { 1.5 } else { 1.0 },
+        border: .Some(border_col),
+        hover_border: .Some(col_teal().with_alpha(0.85)),
+        radius: 10.0,
+        pad: ui.Insets.all(10.0),
+    })
+
+    let (thumb_img, failed) = entry_thumb_id(s, id)
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        color: .Some(col_text()),
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+        color: .Some(if is_active { col_teal() } else { col_muted() }),
+    })
+    let thumb_box_st = v.style(ui.Style {
+        bg: .Some(col_well()),
+        radius: 7.0,
+        clip_children: true,
+    })
+
+    v.col_ix(entry_ix, ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        v.on_click(Msg.SelectEntry { index: entry_ix })
+        v.col("frame", ui.Box { style: thumb_box_st, w: .Fixed { pt: 248.0 }, h: .Fixed { pt: 139.0 }, align: .Center, justify: .Center }, |mut v| {
+            if !thumb_img.is_none() {
+                v.image("img", ui.Size { w: 248.0, h: 139.0 }, thumb_img)
+            } else {
+                let msg = if failed { "Cannot decode image" } else { "Rendering preview..." }
+                let ph_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(col_faint()) })
+                v.text("ph", msg, ph_st)
+            }
+        })
+        v.row("info", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("title", entry.title, title_st)
+            let kind_lbl = match entry.kind {
+                .Scene => if is_active { "Scene · Active" } else { "Scene" }
+                .Picture => if is_active { "Picture · Active" } else { "Picture" }
+            }
+            v.text("meta", kind_lbl, meta_st)
+        })
+    })
+}
+
+priv fn draw_library_pane(s: AppState, mut v: ui.View<Msg>) {
+    let (sc_count, pic_count) = count_by_kind(s.entries.view_of())
+    let total_count = sc_count + pic_count
+    let active_id = if s.worker_online && s.status.wallpaper.len() > 0u64 {
+        s.status.wallpaper
+    } else {
+        s.selected_id
+    }
+
+    let pane_st = v.style(ui.Style {
+        bg: .Some(col_well()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+
+    v.col("library_pane", ui.Box { style: pane_st, w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+        v.row("lib_header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.row("tabs", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                draw_pill_tab(mut v, "tab_all", "All (${total_count})", s.active_tab == .All, Msg.SwitchTab { tab: .All })
+                draw_pill_tab(mut v, "tab_scenes", "Scenes (${sc_count})", s.active_tab == .Scenes, Msg.SwitchTab { tab: .Scenes })
+                draw_pill_tab(mut v, "tab_pics", "Pictures (${pic_count})", s.active_tab == .Pictures, Msg.SwitchTab { tab: .Pictures })
+            })
+            v.row("lib_tools", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                ui.kit.button(mut v, "open_folder", "Pictures folder", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.OpenPicturesFolder)
+                ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.Rescan)
+            })
+        })
+
+        v.scroll("lib_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            let visible_ix = filter_entry_indices(s.entries.view_of(), s.active_tab)
+            v.grid("lib_grid", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }], |mut v| {
+                for j in 0..visible_ix.len() {
+                    let ix = visible_ix[j]
+                    draw_card(s, mut v, ix, s.entries[ix], active_id)
+                }
+            })
+            if visible_ix.len() == 0u64 {
+                let empty_st = v.style(ui.Style {
+                    pad: ui.Insets.xy(16.0, 32.0),
+                    font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+                    color: .Some(col_muted()),
+                })
+                v.text("empty", "No pictures found in Pictures\\Sarab. Drop PNG, JPEG, WebP, BMP, or GIF files there and click Refresh.", empty_st)
+            }
+        })
+    })
+}
+
+priv fn draw_kv(mut v: ui.View<Msg>, key: str, label: str, val: str, mono: bool) {
+    let k_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(col_muted()) })
+    let v_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, if mono { ui.FACE_MONO } else { ui.FACE_MEDIUM }),
+        color: .Some(col_text()),
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.text("k", label, k_st)
+        v.text("v", val, v_st)
+    })
+}
+
+priv fn draw_teal_button(mut v: ui.View<Msg>, key: str, label: str, fill_w: bool, move msg: Msg) {
+    let w: ui.Sizing = if fill_w { .Fill } else { .Hug }
+    let bg = ui.Color.from_rgb(0x14b8a6u32, 1.0)
+    let hover = ui.Color.from_rgb(0x2dd4bfu32, 1.0)
+    let pressed = ui.Color.from_rgb(0x0d9488u32, 1.0)
+    let fg = ui.Color.from_rgb(0x061316u32, 1.0)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center),
+        bg: .Some(bg),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(pressed),
+        color: .Some(fg),
+        radius: 7.0,
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    v.button_box(key, label, w, .Fixed { pt: 34.0 }, st, move msg)
+}
+
+priv fn draw_toggle_row(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(col_well()),
+        hover_bg: .Some(col_surface_hover()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        color: .Some(col_text()),
+    })
+    let track_bg = if checked { col_teal() } else { ui.Color.from_rgb(0x2c3647u32, 1.0) }
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg),
+        corners: .Capsule,
+        pad: ui.Insets.all(2.0),
+    })
+    let knob_col = if checked { ui.Color.from_rgb(0x061316u32, 1.0) } else { col_text() }
+    let knob_st = v.style(ui.Style {
+        bg: .Some(knob_col),
+        corners: .Circle,
+    })
+    v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.on_click(move msg)
+        v.describe_switch(checked)
+        v.text("lbl", label, lbl_st)
+        v.row("track", ui.Box { style: track_st, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: if checked { .End } else { .Start } }, |mut v| {
+            v.decorative()
+            v.rect("knob", ui.Box { style: knob_st, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
+        })
+    })
+}
+
+priv fn draw_inspector_pane(s: AppState, mut v: ui.View<Msg>) {
+    let pane_st = v.style(ui.Style {
+        bg: .Some(col_surface()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+
+    let label_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(col_muted()) })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(col_text()) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(col_muted()) })
+    let div_st = v.style(ui.Style { bg: .Some(col_border()) })
+
+    v.col("inspector", ui.Box { style: pane_st, w: .Fixed { pt: 336.0 }, h: .Fill, gap: 8.0 }, |mut v| {
+        let preview_box_st = v.style(ui.Style {
+            bg: .Some(col_well()),
+            border_w: 1.0,
+            border: .Some(col_border()),
+            radius: 8.0,
+            clip_children: true,
+        })
+        let (prev_img, _) = entry_thumb_id(s, s.selected_id)
+        v.col("preview_frame", ui.Box { style: preview_box_st, w: .Fixed { pt: 306.0 }, h: .Fixed { pt: 172.0 }, align: .Center, justify: .Center }, |mut v| {
+            if !prev_img.is_none() {
+                v.image("preview_img", ui.Size { w: 306.0, h: 172.0 }, prev_img)
+            } else {
+                v.text("preview_none", "Preview unavailable", sub_st)
+            }
+        })
+
+        let (sel_title, sel_sub) = if s.library.resolve(s.selected_id) is .Some(w) {
+            (w.title, entry_subtitle(w))
+        } else {
+            ("Aurora Veil", "Built-in procedural scene")
+        }
+        v.col("sel_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("sel_title", sel_title, head_st)
+            v.text("sel_sub", sel_sub, sub_st)
+        })
+
+        let is_live = s.worker_online && s.status.wallpaper == s.selected_id
+        let apply_lbl = if is_live { "Active on desktop" } else { "Apply wallpaper" }
+        draw_teal_button(mut v, "apply_btn", apply_lbl, true, Msg.ApplySelected)
+
+        v.rect("div1", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+
+        v.col("quality_row", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+            v.text("q_lbl", "Render quality", label_st)
+            ui.kit.segments(mut v, "q_seg", ["Low", "Balanced", "High"], quality_index(s.config.quality), 306.0, .Dark, { ix => Msg.SetQuality { ix } })
+        })
+
+        v.col("fps_row", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+            v.text("fps_lbl", "Target frame rate", label_st)
+            ui.kit.segments(mut v, "fps_seg", ["15", "24", "30", "60"], fps_index(s.config.fps), 306.0, .Dark, { ix => Msg.SetFps { ix } })
+        })
+
+        v.col("toggles", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            draw_toggle_row(mut v, "sw_fs", "Pause for fullscreen apps", s.config.pause_fullscreen, Msg.TogglePauseFullscreen)
+            draw_toggle_row(mut v, "sw_bat", "Pause on battery saver", s.config.pause_battery, Msg.TogglePauseBattery)
+        })
+
+        v.rect("div2", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+
+        v.col("telemetry", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            v.text("t_lbl", "Worker telemetry", label_st)
+            if s.worker_online {
+                draw_kv(mut v, "t_mem", "Memory (WS / Private)", "${format_mb(s.status.memory_bytes)} / ${format_mb(s.status.private_bytes)}", true)
+                draw_kv(mut v, "t_res", "Render / Monitors", "${s.status.render_width}x${s.status.render_height} · ${s.status.monitors} mon", true)
+                draw_kv(mut v, "t_frame", "Frame time / Embed", "${format_frame_us(s.status.frame_us)} · ${s.status.embed}", true)
+                draw_kv(mut v, "t_up", "PID / Uptime", "${s.status.pid} · ${format_uptime(s.status.uptime_s)}", true)
+            } else {
+                draw_kv(mut v, "t_off", "Worker state", "Not running", false)
+                draw_kv(mut v, "t_hint", "Pictures folder", "%USERPROFILE%\\Pictures\\Sarab", false)
+            }
+        })
+    })
+}
+
+priv fn app_draw(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(col_canvas()),
+        pad: ui.Insets.all(14.0),
+    })
+    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+        v.key(.Char { ch: 110u32 }, ui.Mods {}, Msg.NextWallpaper)
+        v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.Rescan)
+        v.key(.Escape, ui.Mods {}, Msg.Quit)
+
+        draw_topbar(s, mut v)
+
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+            draw_library_pane(s, mut v)
+            draw_inspector_pane(s, mut v)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { ui.WindowHost } {
+        run_manager()
+    }
+}
+
+priv fn run_manager() -> u8 needs { ui.WindowHost, std.sys.Host } {
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let profile = std.sys.Env.var("USERPROFILE") ?? ""
+    if local.len() == 0u64 || profile.len() == 0u64 {
+        std.sys.Stdio.eprintln("sarab-manager: LOCALAPPDATA and USERPROFILE must be set")
+        return 1u8
+    }
+    let data = sarab.data_dir(local)
+    let pictures = sarab.pictures_dir(profile)
+    std.sys.Fs.make_dir_all(data) ?? ()
+    std.sys.Fs.make_dir_all(pictures) ?? ()
+
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(b) => b.to_str() ?? "sarab-manager.exe",
+        .None => "sarab-manager.exe",
+    }
+
+    let cfg_path = sarab.data_file(data, sarab.CONFIG_FILE)
+    let sel_path = sarab.data_file(data, sarab.SELECTION_FILE)
+    let st_path = sarab.data_file(data, sarab.STATUS_FILE)
+    let ctl_path = sarab.data_file(data, sarab.CONTROL_FILE)
+
+    let state = AppState {
+        exe_path: argv0,
+        data_dir: data,
+        pictures_dir: pictures,
+        config_path: cfg_path.clone(),
+        selection_path: sel_path.clone(),
+        status_path: st_path,
+        control_path: ctl_path,
+        config: sarab.decode_config(read_text_or(cfg_path, "")),
+        library: sarab.Library.new(),
+        entries: Vec.new(),
+        thumbs: Vec.new(),
+        thumbs_dirty: true,
+        selected_id: sarab.decode_selection(read_text_or(sel_path, "")),
+        active_tab: .All,
+        status: sarab.Status.empty(),
+        worker_online: false,
+        notice: "",
+        last_scan_ns: std.sys.Clock.now(),
+    }
+
+    let _scanned = scan_library(mut state)
+    refresh_status(mut state)
+    if state.worker_online && state.status.wallpaper.len() > 0u64 {
+        state.selected_id = state.library.current_or_default(state.status.wallpaper)
+    }
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_quit_policy(.LastWindowClosed)
+
+    while r.next(
+        mut state,
+        { s, mut sh => app_shell(s, mut sh) },
+        { _win, s, mut v => app_draw(s, mut v) },
+        { mut s, move msg, mut cmds => app_on(mut s, move msg, mut cmds) },
+    ) {
+        if state.thumbs_dirty {
+            let uploaded = false
+            let _ok = r.with_window(ui.app.MAIN, |mut sh| {
+                uploaded = sync_thumbnails(mut state, mut sh)
+            })
+            if uploaded {
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+    }
     0u8
 }
