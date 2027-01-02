@@ -106,12 +106,21 @@ typedef struct SarabVideoTarget {
 #define SARAB_PREROLL_LEAD_100NS 45000000LL
 
 typedef struct SarabVideoFormat {
+    // Display (active picture) dimensions reported to the worker, e.g. 1920x1080.
     uint32_t width;
     uint32_t height;
     uint32_t fps_num;
     uint32_t fps_den;
     uint32_t stride;
     int is_nv12;
+    // Decoded texture dimensions (may include decoder alignment padding, e.g. 1920x1088)
+    // and the active picture rectangle inside that texture from the MF display aperture.
+    uint32_t surface_w;
+    uint32_t surface_h;
+    uint32_t active_x;
+    uint32_t active_y;
+    uint32_t active_w;
+    uint32_t active_h;
 } SarabVideoFormat;
 
 typedef struct SarabDecSlot {
@@ -123,6 +132,12 @@ typedef struct SarabReader {
     IMFSourceReader *source;
     SarabVideoFormat format;
     LONGLONG duration;
+    // Display picture rectangle from the native media type (fallback when the
+    // current type has no aperture attribute yet).
+    uint32_t display_x;
+    uint32_t display_y;
+    uint32_t display_w;
+    uint32_t display_h;
 } SarabReader;
 
 struct SarabVideo {
@@ -156,6 +171,17 @@ struct SarabVideo {
     volatile LONG stop_precache;
     volatile LONG precache_ready;
     SarabVideoFormat presented_format;
+    // Auto-cropped baked letterbox/pillarbox bars (surface pixel coords).
+    int matte_ready;
+    RECT matte_rect;
+    RECT matte_candidate;
+    int matte_have_candidate;
+    int matte_hits;
+    uint64_t matte_next_ms;
+    ID3D11Texture2D *matte_stage;
+    uint32_t matte_stage_w;
+    uint32_t matte_stage_h;
+    DXGI_FORMAT matte_stage_fmt;
     int active;
     int has_first_frame;
 
@@ -254,6 +280,25 @@ static void release_upload_tex(SarabVideo *v) {
     v->upload_fmt = DXGI_FORMAT_UNKNOWN;
 }
 
+static void release_matte_stage(SarabVideo *v) {
+    if (v->matte_stage) {
+        ID3D11Texture2D_Release(v->matte_stage);
+        v->matte_stage = NULL;
+    }
+    v->matte_stage_w = 0;
+    v->matte_stage_h = 0;
+    v->matte_stage_fmt = DXGI_FORMAT_UNKNOWN;
+}
+
+static void reset_matte_state(SarabVideo *v) {
+    v->matte_ready = 0;
+    v->matte_rect = (RECT){ 0, 0, 0, 0 };
+    v->matte_candidate = (RECT){ 0, 0, 0, 0 };
+    v->matte_have_candidate = 0;
+    v->matte_hits = 0;
+    v->matte_next_ms = 0;
+}
+
 static void stop_reader_workers(SarabVideo *v) {
     if (!v) return;
     InterlockedExchange(&v->stop_decode, 1);
@@ -290,6 +335,8 @@ static void close_reader(SarabVideo *v) {
     SAFE_RELEASE(v->reader.source);
     release_vp(v);
     release_upload_tex(v);
+    release_matte_stage(v);
+    reset_matte_state(v);
     v->presented_format = (SarabVideoFormat){0};
     v->active = 0;
     v->has_first_frame = 0;
@@ -535,7 +582,34 @@ static int ensure_video_processor(SarabVideo *v, uint32_t in_w, uint32_t in_h, i
     return 1;
 }
 
-static int read_reader_format(IMFSourceReader *reader, SarabVideoFormat *format) {
+// Read the clean display aperture (MFVideoArea) from a media type. The aperture is
+// relative to the decoded frame: an H.264 1920x1080 stream is commonly decoded into
+// 1920x1088 NV12 surfaces (8 alignment rows) with an aperture of 0,0,1920,1080.
+static int read_type_aperture(IMFMediaType *type, uint32_t frame_w, uint32_t frame_h,
+                              uint32_t *ax, uint32_t *ay, uint32_t *aw, uint32_t *ah) {
+    static const GUID *const keys[2] = { &MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE };
+    for (int i = 0; i < 2; i++) {
+        MFVideoArea area;
+        memset(&area, 0, sizeof(area));
+        UINT32 blob_size = 0, got = 0;
+        if (FAILED(IMFMediaType_GetBlobSize(type, keys[i], &blob_size)) || blob_size < sizeof(MFVideoArea)) continue;
+        if (FAILED(IMFMediaType_GetBlob(type, keys[i], (UINT8 *)&area, sizeof(area), &got)) || got < sizeof(MFVideoArea)) continue;
+        if (area.Area.cx <= 0 || area.Area.cy <= 0) continue;
+        if (area.OffsetX.value < 0 || area.OffsetY.value < 0) continue;
+        int64_t ox = (int64_t)area.OffsetX.value + (area.OffsetX.fract >= 0x8000u ? 1 : 0);
+        int64_t oy = (int64_t)area.OffsetY.value + (area.OffsetY.fract >= 0x8000u ? 1 : 0);
+        if (ox + (int64_t)area.Area.cx > (int64_t)frame_w || oy + (int64_t)area.Area.cy > (int64_t)frame_h) continue;
+        *ax = (uint32_t)ox;
+        *ay = (uint32_t)oy;
+        *aw = (uint32_t)area.Area.cx;
+        *ah = (uint32_t)area.Area.cy;
+        return 1;
+    }
+    return 0;
+}
+
+static int read_reader_format(IMFSourceReader *reader, uint32_t display_x, uint32_t display_y,
+                              uint32_t display_w, uint32_t display_h, SarabVideoFormat *format) {
     IMFMediaType *type = NULL;
     if (FAILED(IMFSourceReader_GetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &type))) {
         return 0;
@@ -548,17 +622,40 @@ static int read_reader_format(IMFSourceReader *reader, SarabVideoFormat *format)
     IMFMediaType_GetUINT64(type, &MF_MT_FRAME_RATE, &rate);
     IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride);
     IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype);
-    IMFMediaType_Release(type);
 
-    uint32_t width = (uint32_t)(size >> 32);
-    uint32_t height = (uint32_t)size;
-    if (!width || !height) return 0;
+    uint32_t surface_w = (uint32_t)(size >> 32);
+    uint32_t surface_h = (uint32_t)size;
+    if (!surface_w || !surface_h) {
+        IMFMediaType_Release(type);
+        return 0;
+    }
+
+    uint32_t ax = 0, ay = 0, aw = surface_w, ah = surface_h;
+    if (!read_type_aperture(type, surface_w, surface_h, &ax, &ay, &aw, &ah)) {
+        if (display_w > 0 && display_h > 0 && display_w <= surface_w && display_h <= surface_h) {
+            ax = (display_x <= surface_w - display_w) ? display_x : 0;
+            ay = (display_y <= surface_h - display_h) ? display_y : 0;
+            aw = display_w;
+            ah = display_h;
+        }
+    }
+    IMFMediaType_Release(type);
 
     int nv12 = IsEqualGUID(&subtype, &MFVideoFormat_NV12);
     uint32_t num = (uint32_t)(rate >> 32), den = (uint32_t)rate;
     *format = (SarabVideoFormat){
-        width, height, num && den ? num : 30, num && den ? den : 1,
-        stride ? stride : (nv12 ? width : width * 4u), nv12
+        .width = aw,
+        .height = ah,
+        .fps_num = num && den ? num : 30,
+        .fps_den = num && den ? den : 1,
+        .stride = stride ? stride : (nv12 ? surface_w : surface_w * 4u),
+        .is_nv12 = nv12,
+        .surface_w = surface_w,
+        .surface_h = surface_h,
+        .active_x = ax,
+        .active_y = ay,
+        .active_w = aw,
+        .active_h = ah,
     };
     return 1;
 }
@@ -586,8 +683,32 @@ static int create_reader(SarabVideo *v, const wchar_t *path, SarabReader *out) {
     SAFE_RELEASE(attrs);
     if (FAILED(hr) || !reader.source) return 0;
 
+    // Native type carries the real picture dimensions before the decoder switches the
+    // current type to a padded NV12 surface (e.g. 1920x1080 -> 1920x1088).
+    IMFMediaType *native = NULL;
+    if (SUCCEEDED(IMFSourceReader_GetNativeMediaType(reader.source, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &native)) && native) {
+        UINT64 nsize = 0;
+        if (SUCCEEDED(IMFMediaType_GetUINT64(native, &MF_MT_FRAME_SIZE, &nsize))) {
+            uint32_t nw = (uint32_t)(nsize >> 32), nh = (uint32_t)nsize;
+            uint32_t ax = 0, ay = 0, aw = 0, ah = 0;
+            if (nw && nh) {
+                if (!read_type_aperture(native, nw, nh, &ax, &ay, &aw, &ah)) {
+                    ax = 0;
+                    ay = 0;
+                    aw = nw;
+                    ah = nh;
+                }
+                reader.display_x = ax;
+                reader.display_y = ay;
+                reader.display_w = aw;
+                reader.display_h = ah;
+            }
+        }
+        IMFMediaType_Release(native);
+    }
+
     if ((!set_reader_type(reader.source, &MFVideoFormat_NV12) && !set_reader_type(reader.source, &MFVideoFormat_RGB32)) ||
-        !read_reader_format(reader.source, &reader.format)) {
+        !read_reader_format(reader.source, reader.display_x, reader.display_y, reader.display_w, reader.display_h, &reader.format)) {
         SAFE_RELEASE(reader.source);
         return 0;
     }
@@ -607,7 +728,7 @@ static HRESULT read_video_sample(SarabReader *reader, IMFSample **sample, DWORD 
     HRESULT hr = IMFSourceReader_ReadSample(reader->source, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM,
                                             0, NULL, flags, time, sample);
     if (SUCCEEDED(hr) && (*flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)) {
-        if (!read_reader_format(reader->source, &reader->format)) return E_FAIL;
+        if (!read_reader_format(reader->source, reader->display_x, reader->display_y, reader->display_w, reader->display_h, &reader->format)) return E_FAIL;
     }
     return hr;
 }
@@ -972,6 +1093,183 @@ static ID3D11Texture2D *ensure_upload_texture(SarabVideo *v, uint32_t w, uint32_
     return v->upload_tex;
 }
 
+// ---------------------------------------------------------------------------
+// Baked letterbox/pillarbox (matte) detection
+// ---------------------------------------------------------------------------
+
+#define SARAB_MATTE_DARK_MAX 32u
+#define SARAB_MATTE_INTERVAL_MS 1000ULL
+#define SARAB_MATTE_CONFIRM_HITS 2
+#define SARAB_MATTE_TOLERANCE 2
+
+static int matte_rect_close(RECT a, RECT b) {
+    return abs((int)(a.left - b.left)) <= SARAB_MATTE_TOLERANCE &&
+           abs((int)(a.top - b.top)) <= SARAB_MATTE_TOLERANCE &&
+           abs((int)(a.right - b.right)) <= SARAB_MATTE_TOLERANCE &&
+           abs((int)(a.bottom - b.bottom)) <= SARAB_MATTE_TOLERANCE;
+}
+
+// Trim uniform near-black bars from the active picture. `base` points at the top-left
+// pixel of the surface, `pitch` is the signed row stride in bytes and `bpp` is 1 for
+// NV12 luma or 4 for BGRA/RGB32 pixels. Returns 0 when the frame has too little real
+// content (fades, black frames) so the caller keeps its previous decision.
+static int detect_matte_rect(const uint8_t *base, int32_t pitch, int bpp,
+                             uint32_t tex_w, uint32_t tex_h,
+                             uint32_t ax, uint32_t ay, uint32_t aw, uint32_t ah,
+                             RECT *out_rect) {
+    if (!base || !out_rect || (bpp != 1 && bpp != 4)) return 0;
+    if (ax >= tex_w || ay >= tex_h) return 0;
+    if (aw > tex_w - ax) aw = tex_w - ax;
+    if (ah > tex_h - ay) ah = tex_h - ay;
+    if (aw < 16u || ah < 16u) return 0;
+
+    uint32_t *counts = (uint32_t *)calloc((size_t)ah + (size_t)aw, sizeof(uint32_t));
+    if (!counts) return 0;
+    uint32_t *row_dark = counts;
+    uint32_t *col_dark = counts + ah;
+
+    for (uint32_t y = 0; y < ah; y++) {
+        const uint8_t *row = base + (ptrdiff_t)(ay + y) * pitch + (size_t)ax * (size_t)bpp;
+        uint32_t dark = 0;
+        if (bpp == 1) {
+            for (uint32_t x = 0; x < aw; x++) {
+                if (row[x] <= SARAB_MATTE_DARK_MAX) {
+                    dark++;
+                    col_dark[x]++;
+                }
+            }
+        } else {
+            for (uint32_t x = 0; x < aw; x++) {
+                const uint8_t *p = row + (size_t)x * 4u;
+                if (p[0] <= SARAB_MATTE_DARK_MAX && p[1] <= SARAB_MATTE_DARK_MAX && p[2] <= SARAB_MATTE_DARK_MAX) {
+                    dark++;
+                    col_dark[x]++;
+                }
+            }
+        }
+        row_dark[y] = dark;
+    }
+
+    // A row/column counts as a bar when >= 98% of its pixels are near-black.
+    uint32_t top = 0;
+    while (top < ah && (uint64_t)row_dark[top] * 50u >= (uint64_t)aw * 49u) top++;
+    uint32_t bottom = 0;
+    while (bottom < ah - top && (uint64_t)row_dark[ah - 1u - bottom] * 50u >= (uint64_t)aw * 49u) bottom++;
+    uint32_t left = 0;
+    while (left < aw && (uint64_t)col_dark[left] * 50u >= (uint64_t)ah * 49u) left++;
+    uint32_t right = 0;
+    while (right < aw - left && (uint64_t)col_dark[aw - 1u - right] * 50u >= (uint64_t)ah * 49u) right++;
+
+    uint32_t cw = aw - left - right;
+    uint32_t ch = ah - top - bottom;
+    int ok = 0;
+    // Keep at least a quarter of each dimension and require some visible detail in the
+    // remaining picture so a dark scene or fade is never cropped into a tiny strip.
+    if (cw * 4u >= aw && ch * 4u >= ah) {
+        uint64_t total = (uint64_t)cw * (uint64_t)ch, bright = 0;
+        for (uint32_t y = top; y < top + ch; y++) {
+            const uint8_t *row = base + (ptrdiff_t)(ay + y) * pitch + (size_t)(ax + left) * (size_t)bpp;
+            if (bpp == 1) {
+                for (uint32_t x = 0; x < cw; x++) {
+                    if (row[x] > SARAB_MATTE_DARK_MAX) bright++;
+                }
+            } else {
+                for (uint32_t x = 0; x < cw; x++) {
+                    const uint8_t *p = row + (size_t)x * 4u;
+                    if (p[0] > SARAB_MATTE_DARK_MAX || p[1] > SARAB_MATTE_DARK_MAX || p[2] > SARAB_MATTE_DARK_MAX) bright++;
+                }
+            }
+        }
+        if (bright * 100u >= total * 5u) {
+            out_rect->left = (LONG)(ax + left);
+            out_rect->top = (LONG)(ay + top);
+            out_rect->right = (LONG)(ax + left + cw);
+            out_rect->bottom = (LONG)(ay + top + ch);
+            ok = 1;
+        }
+    }
+    free(counts);
+    return ok;
+}
+
+static void apply_matte_check(SarabVideo *v, const SarabVideoFormat *fmt,
+                              const uint8_t *base, int32_t pitch, int bpp,
+                              uint32_t tex_w, uint32_t tex_h) {
+    RECT rect;
+    if (!detect_matte_rect(base, pitch, bpp, tex_w, tex_h,
+                           fmt->active_x, fmt->active_y, fmt->active_w, fmt->active_h, &rect)) {
+        return;
+    }
+    if (v->matte_have_candidate && matte_rect_close(v->matte_candidate, rect)) {
+        v->matte_hits++;
+    } else {
+        v->matte_candidate = rect;
+        v->matte_have_candidate = 1;
+        v->matte_hits = 1;
+    }
+    if (v->matte_hits >= SARAB_MATTE_CONFIRM_HITS) {
+        v->matte_rect = v->matte_candidate;
+        v->matte_ready = 1;
+    }
+}
+
+static void maybe_update_matte_gpu(SarabVideo *v, const SarabVideoFormat *fmt, ID3D11Texture2D *src_tex, UINT sub_idx) {
+    uint64_t now = GetTickCount64();
+    if (now < v->matte_next_ms) return;
+    v->matte_next_ms = now + SARAB_MATTE_INTERVAL_MS;
+
+    D3D11_TEXTURE2D_DESC sd;
+    ID3D11Texture2D_GetDesc(src_tex, &sd);
+    int bpp = 0;
+    if (sd.Format == DXGI_FORMAT_NV12) bpp = 1;
+    else if (sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM || sd.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+             sd.Format == DXGI_FORMAT_R8G8B8A8_UNORM) bpp = 4;
+    if (!bpp) return;
+
+    if (!v->matte_stage || v->matte_stage_w != sd.Width || v->matte_stage_h != sd.Height || v->matte_stage_fmt != sd.Format) {
+        release_matte_stage(v);
+        D3D11_TEXTURE2D_DESC st;
+        memset(&st, 0, sizeof(st));
+        st.Width = sd.Width;
+        st.Height = sd.Height;
+        st.MipLevels = 1;
+        st.ArraySize = 1;
+        st.Format = sd.Format;
+        st.SampleDesc.Count = 1;
+        st.Usage = D3D11_USAGE_STAGING;
+        st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(ID3D11Device_CreateTexture2D(v->dev, &st, NULL, &v->matte_stage)) || !v->matte_stage) {
+            release_matte_stage(v);
+            return;
+        }
+        v->matte_stage_w = sd.Width;
+        v->matte_stage_h = sd.Height;
+        v->matte_stage_fmt = sd.Format;
+    }
+
+    ID3D11DeviceContext_CopySubresourceRegion(v->ctx, (ID3D11Resource *)v->matte_stage, 0, 0, 0, 0,
+                                              (ID3D11Resource *)src_tex, sub_idx, NULL);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (SUCCEEDED(ID3D11DeviceContext_Map(v->ctx, (ID3D11Resource *)v->matte_stage, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+        apply_matte_check(v, fmt, (const uint8_t *)mapped.pData, (int32_t)mapped.RowPitch, bpp, sd.Width, sd.Height);
+        ID3D11DeviceContext_Unmap(v->ctx, (ID3D11Resource *)v->matte_stage, 0);
+    }
+}
+
+static void maybe_update_matte_cpu(SarabVideo *v, const SarabVideoFormat *fmt, const uint8_t *data) {
+    uint64_t now = GetTickCount64();
+    if (now < v->matte_next_ms) return;
+    v->matte_next_ms = now + SARAB_MATTE_INTERVAL_MS;
+
+    int32_t pitch = (int32_t)fmt->stride;
+    if (pitch == 0 || fmt->surface_w == 0 || fmt->surface_h == 0) return;
+    const uint8_t *base = data;
+    if (pitch < 0) {
+        base = data + (size_t)(fmt->surface_h - 1u) * (size_t)(-pitch);
+    }
+    apply_matte_check(v, fmt, base, pitch, fmt->is_nv12 ? 1 : 4, fmt->surface_w, fmt->surface_h);
+}
+
 static int blit_texture_to_monitors(SarabHost *h, SarabVideo *v, ID3D11Texture2D *src_tex, UINT sub_idx) {
     if (!h->video_mode) {
         h->video_mode = 1;
@@ -986,7 +1284,9 @@ static int blit_texture_to_monitors(SarabHost *h, SarabVideo *v, ID3D11Texture2D
         if (mw > max_w) max_w = mw;
         if (mh > max_h) max_h = mh;
     }
-    if (!ensure_video_processor(v, v->presented_format.width, v->presented_format.height, max_w, max_h)) {
+    uint32_t vp_w = v->presented_format.surface_w ? v->presented_format.surface_w : v->presented_format.width;
+    uint32_t vp_h = v->presented_format.surface_h ? v->presented_format.surface_h : v->presented_format.height;
+    if (!ensure_video_processor(v, vp_w, vp_h, max_w, max_h)) {
         return 0;
     }
 
@@ -1057,23 +1357,65 @@ static int blit_texture_to_monitors(SarabHost *h, SarabVideo *v, ID3D11Texture2D
         if (back) ID3D11Texture2D_Release(back);
         if (!ov) continue;
 
-        // Aspect-preserving center-crop (cover) from video source to monitor rectangle.
-        int64_t vw = (int64_t)v->presented_format.width;
-        int64_t vh = (int64_t)v->presented_format.height;
+        // Source rect: active picture from the MF display aperture (clamped to the real
+        // texture), trimmed by the auto-detected letterbox/pillarbox matte, then
+        // aspect-preserving center-cropped (cover) to the monitor rectangle.
+        D3D11_TEXTURE2D_DESC td;
+        ID3D11Texture2D_GetDesc(src_tex, &td);
+        int64_t tex_w = (int64_t)td.Width;
+        int64_t tex_h = (int64_t)td.Height;
+        int64_t ax = (int64_t)v->presented_format.active_x;
+        int64_t ay = (int64_t)v->presented_format.active_y;
+        int64_t aw = (int64_t)v->presented_format.active_w;
+        int64_t ah = (int64_t)v->presented_format.active_h;
+        if (aw <= 0 || ah <= 0) {
+            ax = 0;
+            ay = 0;
+            aw = tex_w;
+            ah = tex_h;
+        }
+        if (ax < 0) ax = 0;
+        if (ay < 0) ay = 0;
+        if (ax > tex_w) ax = tex_w;
+        if (ay > tex_h) ay = tex_h;
+        if (aw > tex_w - ax) aw = tex_w - ax;
+        if (ah > tex_h - ay) ah = tex_h - ay;
+        if (aw <= 0) {
+            ax = 0;
+            aw = tex_w;
+        }
+        if (ah <= 0) {
+            ay = 0;
+            ah = tex_h;
+        }
+        if (v->matte_ready) {
+            int64_t ml = v->matte_rect.left > ax ? (int64_t)v->matte_rect.left : ax;
+            int64_t mt = v->matte_rect.top > ay ? (int64_t)v->matte_rect.top : ay;
+            int64_t mr = v->matte_rect.right < ax + aw ? (int64_t)v->matte_rect.right : ax + aw;
+            int64_t mb = v->matte_rect.bottom < ay + ah ? (int64_t)v->matte_rect.bottom : ay + ah;
+            if (mr - ml >= 16 && mb - mt >= 16) {
+                ax = ml;
+                ay = mt;
+                aw = mr - ml;
+                ah = mb - mt;
+            }
+        }
+        int64_t bw = aw;
+        int64_t bh = ah;
         int64_t mw = (int64_t)t->width;
         int64_t mh = (int64_t)t->height;
-        RECT src_rc = { 0, 0, (LONG)vw, (LONG)vh };
-        if (vw * mh > mw * vh && mh > 0) {
-            int64_t cw = (vh * mw) / mh;
-            if (cw > 0 && cw <= vw) {
-                int64_t cx = (vw - cw) / 2;
+        RECT src_rc = { (LONG)ax, (LONG)ay, (LONG)(ax + aw), (LONG)(ay + ah) };
+        if (bw * mh > mw * bh && mh > 0) {
+            int64_t cw = (bh * mw) / mh;
+            if (cw > 0 && cw <= bw) {
+                int64_t cx = ax + (bw - cw) / 2;
                 src_rc.left = (LONG)cx;
                 src_rc.right = (LONG)(cx + cw);
             }
         } else if (mw > 0) {
-            int64_t ch = (vw * mh) / mw;
-            if (ch > 0 && ch <= vh) {
-                int64_t cy = (vh - ch) / 2;
+            int64_t ch = (bw * mh) / mw;
+            if (ch > 0 && ch <= bh) {
+                int64_t cy = ay + (bh - ch) / 2;
                 src_rc.top = (LONG)cy;
                 src_rc.bottom = (LONG)(cy + ch);
             }
@@ -1133,6 +1475,12 @@ __declspec(dllexport) int64_t sarab_video_step(int64_t handle) {
     if (!slot.sample) {
         return 0;
     }
+    if (v->presented_format.active_w > 0 &&
+        (v->presented_format.active_x != slot.format.active_x || v->presented_format.active_y != slot.format.active_y ||
+         v->presented_format.active_w != slot.format.active_w || v->presented_format.active_h != slot.format.active_h ||
+         v->presented_format.surface_w != slot.format.surface_w || v->presented_format.surface_h != slot.format.surface_h)) {
+        reset_matte_state(v);
+    }
     v->presented_format = slot.format;
 
     IMFSample *sample = slot.sample;
@@ -1145,6 +1493,7 @@ __declspec(dllexport) int64_t sarab_video_step(int64_t handle) {
             UINT sub_idx = 0;
             if (SUCCEEDED(IMFDXGIBuffer_GetResource(dxgi_buf, &IID_ID3D11Texture2D, (void **)&src_tex)) && src_tex) {
                 IMFDXGIBuffer_GetSubresourceIndex(dxgi_buf, &sub_idx);
+                maybe_update_matte_gpu(v, &slot.format, src_tex, sub_idx);
                 presented = blit_texture_to_monitors(h, v, src_tex, sub_idx);
                 ID3D11Texture2D_Release(src_tex);
             }
@@ -1153,8 +1502,11 @@ __declspec(dllexport) int64_t sarab_video_step(int64_t handle) {
             BYTE *data = NULL;
             DWORD max_len = 0, cur_len = 0;
             if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &data, &max_len, &cur_len)) && data && cur_len > 0) {
+                maybe_update_matte_cpu(v, &slot.format, data);
                 DXGI_FORMAT fmt = slot.format.is_nv12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8X8_UNORM;
-                ID3D11Texture2D *up = ensure_upload_texture(v, slot.format.width, slot.format.height, fmt);
+                uint32_t up_w = slot.format.surface_w ? slot.format.surface_w : slot.format.width;
+                uint32_t up_h = slot.format.surface_h ? slot.format.surface_h : slot.format.height;
+                ID3D11Texture2D *up = ensure_upload_texture(v, up_w, up_h, fmt);
                 if (up) {
                     ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)up, 0, NULL, data, slot.format.stride, 0);
                     presented = blit_texture_to_monitors(h, v, up, 0);
@@ -1266,8 +1618,17 @@ __declspec(dllexport) int32_t sarab_video_thumb(
                             BYTE *base = stride < 0 ? (px + (size_t)(sh - 1u) * (size_t)abs_stride) : px;
                             int row_step = stride;
 
-                            // Aspect-preserving center-crop from sw x sh -> dst_w x dst_h.
+                            // Trim baked letterbox/pillarbox bars like the live renderer does,
+                            // then aspect-preserving center-crop from the picture to dst_w x dst_h.
+                            int64_t ox = 0, oy = 0;
                             int64_t vw = (int64_t)sw, vh = (int64_t)sh;
+                            RECT matte;
+                            if (detect_matte_rect(base, row_step, 4, sw, sh, 0, 0, sw, sh, &matte)) {
+                                ox = matte.left;
+                                oy = matte.top;
+                                vw = (int64_t)matte.right - matte.left;
+                                vh = (int64_t)matte.bottom - matte.top;
+                            }
                             int64_t dw = (int64_t)dst_w, dh = (int64_t)dst_h;
                             int64_t crop_x = 0, crop_y = 0, crop_w = vw, crop_h = vh;
                             if (vw * dh > dw * vh && dh > 0) {
@@ -1284,12 +1645,12 @@ __declspec(dllexport) int32_t sarab_video_thumb(
                             uint8_t *rgba = (uint8_t *)malloc(out_bytes);
                             if (rgba) {
                                 for (int y = 0; y < dst_h; y++) {
-                                    int sy = (int)(crop_y + ((int64_t)y * crop_h + crop_h / 2 / dst_h) / dh);
+                                    int sy = (int)(oy + crop_y + ((int64_t)y * crop_h + crop_h / 2 / dst_h) / dh);
                                     if (sy < 0) sy = 0;
                                     if ((uint32_t)sy >= sh) sy = (int)sh - 1;
                                     const BYTE *src_row = base + (ptrdiff_t)sy * (ptrdiff_t)row_step;
                                     for (int x = 0; x < dst_w; x++) {
-                                        int sx = (int)(crop_x + ((int64_t)x * crop_w) / dw);
+                                        int sx = (int)(ox + crop_x + ((int64_t)x * crop_w) / dw);
                                         if (sx < 0) sx = 0;
                                         if ((uint32_t)sx >= sw) sx = (int)sw - 1;
                                         const BYTE *p = src_row + (size_t)sx * 4u;

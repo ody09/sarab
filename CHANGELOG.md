@@ -2,6 +2,17 @@
 
 All notable changes to **Sarab** are documented in this file.
 
+## [0.4.1] - 2027-01-02
+
+### Fixed
+- **Video Fill / Letterbox & Pillarbox Bars (`worker/platform/video_d3d11.c`)**:
+  - **Media Foundation display aperture:** decode format parsing now reads `MF_MT_MINIMUM_DISPLAY_APERTURE` / `MF_MT_GEOMETRIC_APERTURE` (falling back to the native media type's display rectangle) instead of trusting the decoder's padded `MF_MT_FRAME_SIZE`. H.264 1080p streams decoded into `1920x1088` NV12 alignment surfaces (e.g. the reported YouTube wallpaper) are now treated as `1920x1080` active picture, fixing a ~5 px upward shift and a black padding strip at the bottom. The video processor is enumerated with the padded surface size and blits with the aperture source rect. `status.json` / `sarab_video_info` keep reporting the active `1920x1080` dimensions.
+  - **Automatic baked-bar trimming:** while playing, the active picture is sampled (GPU staging readback or CPU buffer) at most once per second; uniform near-black rows/columns (>= 98% pixels with level <= 32) are detected as baked matte bars, confirmed after 2 consecutive checks within 2 px, and cropped before the existing aspect-preserving cover scale to the monitor. Safety guards require >= 25% remaining width/height and >= 5% visible detail so dark scenes, fades, and normal full-frame videos are left untouched. Video thumbnails (`--thumb` / `cache\thumbs`) use the same matte trim so cards match the desktop.
+  - Verified on the reported YouTube wallpaper (`youtube:9-df96qaBNY`, baked 31 px top / 32 px bottom bars): the 2560x1440 desktop surface now fills edge-to-edge at ~60 fps with no top gap and no bottom padding strip; synthetic full-frame, letterboxed, and pillarboxed test videos confirmed no false-positive cropping and full fill.
+
+### Documentation
+- Updated `README.md`, `docs/README.ar.md`, `docs/benchmarks-and-limitations.md`, and `AGENTS.md` for v0.4.1 video fill behavior.
+
 ## [0.4.0] - 2027-01-02
 
 ### Added

@@ -48,12 +48,13 @@ Plus support for:
 - **Local static pictures** (`PNG`, `JPEG`, `WebP`, `BMP`, first-frame `GIF`) in `%USERPROFILE%\Pictures\Sarab`
 - **Local high-res / 60 FPS videos** (`MP4`, `MKV`, `WebM`, `MOV`, `M4V`) in `%USERPROFILE%\Videos\Sarab` (or `Pictures\Sarab`)
 - **YouTube wallpapers (`1080p` / `2K` / `4K` @ 60 FPS)** — paste any YouTube link in `Sarab Manager` to stream live directly over HTTPS with background pre-caching and smooth looping, or download offline with Pause/Resume/Cancel controls
+- **Edge-to-edge video fill** — baked-in black letterbox/pillarbox bars are detected and trimmed automatically (also in thumbnails), and decoder alignment padding is excluded via the Media Foundation display aperture, then the picture is center-cropped to cover the monitor
 
 ---
 
 ## Download & Quick Start (Windows 10/11 x64)
 
-1. Download **`Sarab-v0.4.0-win64.zip`** from the [**Latest Release**](https://github.com/ody09/sarab/releases/latest). The archive is portable (no installer, unsigned binaries — Windows SmartScreen may warn; choose *More info → Run anyway*).
+1. Download **`Sarab-v0.4.1-win64.zip`** from the [**Latest Release**](https://github.com/ody09/sarab/releases/latest). The archive is portable (no installer, unsigned binaries — Windows SmartScreen may warn; choose *More info → Run anyway*).
 2. Extract the archive anywhere (e.g. `C:\Program Files\Sarab` or `Desktop\Sarab`).
 3. Run **`sarab-manager.exe`** to open the library, pick a scene/picture/video or paste a YouTube link, and click **Start worker**.
 4. Drop images into `%USERPROFILE%\Pictures\Sarab` or videos into `%USERPROFILE%\Videos\Sarab` and click **Refresh**.
@@ -68,6 +69,7 @@ Plus support for:
 - **Ultra-low memory footprint:** ~8.1 MB private RAM (`16.4 MB` working set) on default `Low @ 30 FPS`.
 - **Smart auto-pause:** Automatically pauses rendering when a fullscreen app is active, Windows battery saver is enabled, or your session is locked (`WTS` + desktop input probe).
 - **Per-monitor support & DPI awareness:** Per-monitor V2 DPI aware with independent scaled render buffers and Explorer-restart (`TaskbarCreated`) recovery.
+- **Full-screen video fit:** Media Foundation display apertures are honored (so `1920x1088` decoder alignment surfaces render as `1920x1080`), and uniform near-black letterbox/pillarbox bars baked into a video are auto-detected (sampled once per second, confirmed over 2 checks) and cropped before cover-scaling to the monitor; full-frame videos and dark fades are left untouched by safety guards.
 - **Settings drawer:** Right-side overlay with **Performance** (quality, scene FPS, default YouTube quality persisted as `yt_height`), **Power & Pausing** (fullscreen, battery saver, always-on lock pause), **Startup & System** (per-user autostart via `HKCU\...\Run`, no admin), **Library & Storage** (open Pictures/Videos/Data folders, clear thumbnail and stream caches while keeping offline MP4s), **About** (version, worker state, GitHub links), plus **Reset defaults** and **Done**; closes with *Esc*, *Done*/*Close*, or clicking outside.
 - **Zero-dependency portable binaries:** Only standard Windows system DLLs (`user32`, `gdi32`, `d3d12`, `dwrite`, `dwmapi`, `wtsapi32`, etc.); YouTube support bootstraps `yt-dlp.exe` into `%LOCALAPPDATA%\Sarab\bin` on first use (and uses `ffmpeg.exe` when present for faststart remuxing).
 - **Hand-editable atomic IPC (`%LOCALAPPDATA%\Sarab`):** `config.json`, `selection.json`, `status.json`, and `control.txt`.
@@ -150,7 +152,7 @@ We keep limitations transparent:
 - **CPU procedural scenes vs GPU video:** Video playback (`MP4`/YouTube) runs on the GPU (`D3D11` + `Media Foundation`), while the built-in procedural scenes run on CPU (`Low`/`Balanced` recommended).
 - **YouTube codec note:** On Windows 10/11, 2K/4K YouTube streams (`VP9`/`AV1`) use the built-in Microsoft VP9/AV1 Video Extensions (installed by default on Windows 11; available free from Microsoft Store on Windows 10).
 - **Custom desktop shells:** If you run a third-party desktop shell that paints its own opaque full-screen cover window above `Progman`, Windows composites that opaque shell window over Sarab even though Sarab is correctly parented behind `SHELLDLL_DefView`.
-- **Testing coverage & packaging:** Benchmarks and manager tests were run on Windows 11 x64 at `2560×1440` with 150% DPI, with the worker verified through `--render`/status telemetry while a custom shell covered `Progman`; a standard Explorer desktop, multi-monitor layouts, and Windows 10 were not directly verified in this environment, and no long-duration soak test has been run. Distribution is a portable `.zip` only (no installer, no code signing).
+- **Testing coverage & packaging:** Benchmarks and manager tests were run on Windows 11 x64 at `2560×1440` with 150% DPI; the worker was verified through `--render`/status telemetry and direct captures of the `SarabWallpaper.Surface` desktop surface (the custom shell in the test environment hides `Progman` layers behind it). Video fill fixes (aperture + baked-bar trimming) were checked against the reported YouTube wallpaper and synthetic full-frame, letterboxed, and pillarboxed videos. A standard Explorer desktop, multi-monitor layouts, and Windows 10 were not directly verified in this environment, and no long-duration soak test has been run. Distribution is a portable `.zip` only (no installer, no code signing).
 - **Planned next:** GPU-accelerated procedural shaders and interactive/audio-reactive presets.
 
 ---

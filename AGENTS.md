@@ -32,6 +32,11 @@ declare `overlay: true`; every descendant must inherit the overlay layer implici
 route row, so `Scene.pick(.Scroll, ...)` and wheel scrolling stop working. Regression test:
 `manager/src/ui_tests.blood`.
 
+## Video Fill Notes (`worker/platform/video_d3d11.c`)
+
+- `SarabVideoFormat.width/height` are the logical/active picture dimensions (reported in `sarab_video_info` and `status.json`); `surface_w/surface_h` are the decoded texture dimensions (MF may pad, e.g. `1920x1088` NV12 for 1080p H.264); `active_x/y/w/h` is the display aperture inside the surface (`MF_MT_MINIMUM_DISPLAY_APERTURE`, then `MF_MT_GEOMETRIC_APERTURE`, then the native media type's display rect, then the full surface). The video processor is enumerated with the surface dimensions and blits from the aperture rectangle.
+- Baked letterbox/pillarbox bars are auto-trimmed: `detect_matte_rect` scans the active picture (NV12 luma or BGRA/RGB32; rows/columns with >= 98% pixels <= 32 are bars; >= 25% of each dimension must remain and >= 5% of remaining pixels must be brighter than 32), `apply_matte_check` confirms 2 consecutive checks within 2 px, sampled at most once per second (`SARAB_MATTE_INTERVAL_MS`) via a cached staging texture on the GPU path or directly from the CPU buffer. State resets when the format/aperture/surface changes or the reader closes. `sarab_video_thumb` calls `detect_matte_rect` directly so thumbnails match the live crop. Cover-scaling (`cover` crop centered) runs after the matte trim.
+
 ## Regenerating Scene Lookup Tables
 
 Edit gradient stops in `tools/gen_tables.py` and run:
