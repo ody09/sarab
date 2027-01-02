@@ -4,6 +4,9 @@ namespace sarab.manager
 extern service HostManager {
     fn spawn_quiet(args: [u8]) -> u64 = "sarab_mgr_spawn_quiet"
     fn kill_pid(pid: u64) -> i32 = "sarab_mgr_kill_pid"
+    fn autostart_get() -> i32 = "sarab_mgr_autostart_get"
+    fn autostart_set(enabled: i32, exe: [u8]) -> i32 = "sarab_mgr_autostart_set"
+    fn open_url(url: [u8]) -> i32 = "sarab_mgr_open_url"
 }
 
 priv const POLL_MS: i64 = 300i64
@@ -48,6 +51,10 @@ struct AppState {
     yt_resolving: bool
     yt_resolve_started_unix: u64
     show_downloads: bool
+    show_settings: bool
+    autostart_on: bool
+    settings_notice: str
+    settings_notice_is_err: bool
     status: sarab.Status
     worker_online: bool
     notice: str
@@ -87,6 +94,15 @@ enum Msg {
     ToggleWorker
     OpenPicturesFolder
     OpenVideosFolder
+    OpenSettings
+    CloseSettings
+    ToggleAutostart
+    OpenDataFolder
+    ClearThumbCache
+    ClearStreamCache
+    ResetSettings
+    OpenRepository
+    OpenIssues
     Quit
 }
 
@@ -151,6 +167,31 @@ priv fn set_notice(mut s: AppState, msg: view str, is_err: bool) {
     s.notice_is_err = is_err
 }
 
+priv fn set_settings_notice(mut s: AppState, msg: view str, is_err: bool) {
+    s.settings_notice = msg.to_owned()
+    s.settings_notice_is_err = is_err
+}
+
+/// Delete every regular file directly inside `dir`; returns how many were removed.
+priv fn clear_dir_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0u64
+    match try std.sys.Fs.list(dir) {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind == .File {
+                    let p = sarab.join_path(dir, e.name)
+                    match try std.sys.Fs.remove(p) {
+                        .Ok(_) => removed += 1u64,
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    removed
+}
+
 priv fn send_control(s: AppState, move cmd: sarab.Command) -> bool needs { std.sys.Fs } {
     write_atomic_text(s.control_path, sarab.encode_command(cmd))
 }
@@ -160,6 +201,10 @@ priv fn save_config_and_reload(s: AppState) needs { std.sys.Fs } {
     if s.worker_online {
         let _c = send_control(s, .Reload)
     }
+}
+
+priv fn save_config_only(s: AppState) needs { std.sys.Fs } {
+    let _w = write_atomic_text(s.config_path, sarab.encode_config(s.config))
 }
 
 priv fn save_downloads_store(s: AppState) needs { std.sys.Fs } {
@@ -1041,6 +1086,8 @@ priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { H
         }
         .SetYtHeight { ix } => {
             s.yt_height_ix = ix
+            s.config.yt_height = yt_height_at(ix)
+            save_config_only(s)
         }
         .YtEdit { change } => {
             let _ = s.yt_field.apply_change(change)
@@ -1208,6 +1255,9 @@ priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { H
         }
         .ToggleDownloadsDrawer => {
             s.show_downloads = !s.show_downloads
+            if s.show_downloads {
+                s.show_settings = false
+            }
         }
         .CloseDownloadsDrawer => {
             s.show_downloads = false
@@ -1235,6 +1285,72 @@ priv fn app_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { H
         .OpenVideosFolder => {
             std.sys.Fs.make_dir_all(s.videos_dir) ?? ()
             let _ok = launch_detached("explorer.exe", [s.videos_dir.clone()])
+        }
+        .OpenSettings => {
+            s.show_settings = true
+            s.show_downloads = false
+            s.autostart_on = HostManager.autostart_get() != 0i32
+            s.settings_notice = ""
+            s.settings_notice_is_err = false
+        }
+        .CloseSettings => {
+            s.show_settings = false
+        }
+        .ToggleAutostart => {
+            let want = !s.autostart_on
+            let worker_bin = resolve_worker_bin(s)
+            if want && !path_exists(worker_bin) {
+                s.autostart_on = HostManager.autostart_get() != 0i32
+                set_settings_notice(mut s, "Cannot enable: sarab.exe was not found next to sarab-manager.exe", true)
+            } else {
+                let exe_bytes = std.bytes.of_str(worker_bin)
+                let _r = HostManager.autostart_set(if want { 1i32 } else { 0i32 }, exe_bytes.view_of())
+                s.autostart_on = HostManager.autostart_get() != 0i32
+                if s.autostart_on == want {
+                    if want {
+                        set_settings_notice(mut s, "Sarab will start with Windows (sarab.exe at sign-in)", false)
+                    } else {
+                        set_settings_notice(mut s, "Sarab will no longer start with Windows", false)
+                    }
+                } else {
+                    set_settings_notice(mut s, "Could not update the Windows startup entry", true)
+                }
+            }
+        }
+        .OpenDataFolder => {
+            std.sys.Fs.make_dir_all(s.data_dir) ?? ()
+            let _ok = launch_detached("explorer.exe", [s.data_dir.clone()])
+        }
+        .ClearThumbCache => {
+            let n = clear_dir_files(s.thumbs_dir)
+            s.thumbs_dirty = true
+            set_settings_notice(mut s, "Cleared ${n} cached thumbnails - previews regenerate automatically", false)
+        }
+        .ClearStreamCache => {
+            let n = clear_dir_files(sarab.stream_cache_dir(s.data_dir))
+            set_settings_notice(mut s, "Cleared ${n} stream cache files", false)
+        }
+        .ResetSettings => {
+            let d = sarab.Config.default()
+            s.config = sarab.Config {
+                fps: d.fps,
+                quality: d.quality,
+                pause_fullscreen: d.pause_fullscreen,
+                pause_battery: d.pause_battery,
+                user_paused: s.config.user_paused,
+                yt_height: d.yt_height,
+            }
+            s.yt_height_ix = yt_height_index(s.config.yt_height)
+            save_config_and_reload(s)
+            set_settings_notice(mut s, "Settings restored to defaults (Low quality, 30 FPS)", false)
+        }
+        .OpenRepository => {
+            let url = std.bytes.of_str("https://github.com/ody09/sarab")
+            let _ok = HostManager.open_url(url.view_of())
+        }
+        .OpenIssues => {
+            let url = std.bytes.of_str("https://github.com/ody09/sarab/issues")
+            let _ok = HostManager.open_url(url.view_of())
         }
         .Quit => {
             cmds.quit()
@@ -1485,6 +1601,11 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
             let dl_bg = if s.show_downloads || active_dl > 0u64 { col_teal().with_alpha(0.16) } else { col_card() }
             let dl_bd = if s.show_downloads || active_dl > 0u64 { col_teal().with_alpha(0.55) } else { col_border() }
             draw_pill_btn_icon(mut v, "dl_drawer_btn", .Some(.Download), dl_lbl, dl_fg, dl_bg, dl_bd, 28.0, false, Msg.ToggleDownloadsDrawer)
+
+            let set_fg = if s.show_settings { col_teal() } else { col_text() }
+            let set_bg = if s.show_settings { col_teal().with_alpha(0.16) } else { col_card() }
+            let set_bd = if s.show_settings { col_teal().with_alpha(0.55) } else { col_border() }
+            draw_pill_btn_icon(mut v, "settings_btn", .Some(.Settings), "Settings", set_fg, set_bg, set_bd, 28.0, false, Msg.OpenSettings)
 
             draw_pill_btn_icon(mut v, "next_btn", .Some(.Next), "Next", col_text(), col_card(), col_border(), 28.0, false, Msg.NextWallpaper)
             let pause_ic = if s.config.user_paused { IconKind.Play } else { IconKind.Pause }
@@ -1783,7 +1904,7 @@ priv fn draw_library_pane(s: AppState, mut v: ui.View<Msg>) {
     })
 }
 
-priv fn draw_toggle_row(mut v: ui.View<Msg>, key: str, icon: IconKind, label: str, checked: bool, move msg: Msg) {
+priv fn draw_toggle_row(mut v: ui.View<Msg>, key: str, icon: IconKind, label: str, checked: bool, overlay: bool, move msg: Msg) {
     let row_st = v.style(ui.Style {
         bg: .Some(col_well()),
         hover_bg: .Some(col_card_hover()),
@@ -1791,17 +1912,18 @@ priv fn draw_toggle_row(mut v: ui.View<Msg>, key: str, icon: IconKind, label: st
         border: .Some(col_border()),
         radius: 7.0,
         pad: ui.Insets.xy(10.0, 7.0),
+        overlay,
     })
-    let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(col_text()) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(col_text()), overlay })
     let track_bg = if checked { col_teal() } else { ui.Color.from_rgb(0x2c3647u32, 1.0) }
-    let track_st = v.style(ui.Style { bg: .Some(track_bg), corners: .Capsule, pad: ui.Insets.all(2.0) })
+    let track_st = v.style(ui.Style { bg: .Some(track_bg), corners: .Capsule, pad: ui.Insets.all(2.0), overlay })
     let knob_col = if checked { col_on_teal() } else { col_text() }
-    let knob_st = v.style(ui.Style { bg: .Some(knob_col), corners: .Circle })
+    let knob_st = v.style(ui.Style { bg: .Some(knob_col), corners: .Circle, overlay })
     v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
         v.on_click(move msg)
         v.describe_switch(checked)
         v.row("lbl_wrap", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
-            draw_icon(mut v, "ic", icon, 13.0, if checked { col_teal() } else { col_faint() })
+            draw_icon_layer(mut v, "ic", icon, 13.0, if checked { col_teal() } else { col_faint() }, overlay)
             v.text("lbl", label, lbl_st)
         })
         v.row("track", ui.Box { style: track_st, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: if checked { .End } else { .Start } }, |mut v| {
@@ -1979,8 +2101,12 @@ priv fn draw_inspector_pane(s: AppState, mut v: ui.View<Msg>) {
         })
 
         v.col("toggles", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
-            draw_toggle_row(mut v, "sw_fs", .Monitor, "Pause for fullscreen apps", s.config.pause_fullscreen, Msg.TogglePauseFullscreen)
-            draw_toggle_row(mut v, "sw_bat", .Battery, "Pause on battery saver", s.config.pause_battery, Msg.TogglePauseBattery)
+            draw_toggle_row(mut v, "sw_fs", .Monitor, "Pause for fullscreen apps", s.config.pause_fullscreen, false, Msg.TogglePauseFullscreen)
+            draw_toggle_row(mut v, "sw_bat", .Battery, "Pause on battery saver", s.config.pause_battery, false, Msg.TogglePauseBattery)
+        })
+        v.row("more_settings_row", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }, |mut v| {
+            draw_pill_btn_icon(mut v, "all_settings_btn", .Some(.Settings), "All settings", col_teal(), col_teal().with_alpha(0.10), col_teal().with_alpha(0.40), 27.0, false, Msg.OpenSettings)
+            draw_pill_btn_icon(mut v, "open_data_btn", .Some(.Folder), "Data folder", col_muted(), col_card(), col_border(), 27.0, false, Msg.OpenDataFolder)
         })
 
         v.rect("div2", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
@@ -2006,6 +2132,204 @@ priv fn draw_inspector_pane(s: AppState, mut v: ui.View<Msg>) {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Settings drawer (overlay)
+// ---------------------------------------------------------------------------
+
+priv fn draw_overlay_segments(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32, pick: |u64| -> Msg) {
+    let n = labels.len()
+    let shell_st = v.style(ui.Style {
+        bg: .Some(col_well()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        radius: 9.0,
+        pad: ui.Insets.all(2.0),
+    })
+    v.row(key, ui.Box { style: shell_st, w: .Fixed { pt: width }, h: .Fixed { pt: 30.0 }, gap: 2.0, align: .Center }, |mut v| {
+        for i in 0..n {
+            let selected = i == choice
+            let item_st = v.style(ui.Style {
+                bg: .Some(if selected { col_teal().with_alpha(0.16) } else { ui.Color.clear() }),
+                hover_bg: .Some(if selected { col_teal().with_alpha(0.22) } else { col_card_hover() }),
+                pressed_bg: .Some(col_teal().with_alpha(0.28)),
+                border_w: 1.0,
+                border: .Some(if selected { col_teal().with_alpha(0.55) } else { ui.Color.clear() }),
+                radius: 7.0,
+            })
+            let txt_st = v.style(ui.Style {
+                font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+                color: .Some(if selected { col_teal_bright() } else { col_muted() }),
+            })
+            let lbl = labels[i]
+            let m = pick(i)
+            v.row(lbl, ui.Box { style: item_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                v.on_click(m)
+                v.describe_click_label(lbl.clone())
+                v.text("t", lbl, txt_st)
+            })
+        }
+    })
+}
+
+priv fn draw_settings_head(mut v: ui.View<Msg>, icon: IconKind, title: str, st: ui.StyleId) {
+    v.row("sec_hdr", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
+        draw_icon_layer(mut v, "sec_ic", icon, 13.0, col_teal(), false)
+        v.text("sec_t", title, st)
+    })
+}
+
+priv fn draw_settings_overlay(s: AppState, mut v: ui.View<Msg>) {
+    if !s.show_settings {
+        return
+    }
+    let scrim_st = v.style(ui.Style { bg: .Some(col_scrim()), overlay: true, blocks_input: true })
+    let drawer_st = v.style(ui.Style {
+        bg: .Some(col_surface()),
+        border_w: 1.0,
+        border: .Some(col_border_hi()),
+        shadow_blur: 28.0,
+        shadow_alpha: 0.55,
+        radius: 12.0,
+        pad: ui.Insets.all(16.0),
+        overlay: true,
+    })
+    let scroll_st = v.style(ui.Style {})
+    let head_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(col_text()) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(col_muted()) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        radius: 10.0,
+        pad: ui.Insets.all(11.0),
+    })
+    let sec_title_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(col_faint()) })
+    let row_lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(col_text()) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(col_muted()) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(col_muted()) })
+    let online_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(col_teal()) })
+    let offline_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(col_faint()) })
+    let seg_w = 390.0
+
+    v.row("settings_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(14.0) }, |mut v| {
+        v.on_click(Msg.CloseSettings)
+        v.col("settings_drawer", ui.Box { style: drawer_st, w: .Fixed { pt: 460.0 }, h: .Fill, gap: 12.0 }, |mut v| {
+            v.describe_dialog()
+            v.row("set_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.row("set_hdr_row", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }, |mut v| {
+                    draw_icon_layer(mut v, "set_hdr_ic", .Settings, 18.0, col_teal(), false)
+                    v.col("set_hdr_txt", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("h", "Settings", head_st)
+                        v.text("s", "Performance, power, startup & storage", sub_st)
+                    })
+                })
+                draw_pill_btn_icon(mut v, "close_set", .Some(.Close), "Close", col_text(), col_card(), col_border(), 28.0, false, Msg.CloseSettings)
+            })
+
+            if s.settings_notice.len() > 0u64 {
+                let nc = if s.settings_notice_is_err { col_danger() } else { col_teal() }
+                let n_st = v.style(ui.Style {
+                    bg: .Some(nc.with_alpha(0.10)),
+                    border_w: 1.0,
+                    border: .Some(nc.with_alpha(0.35)),
+                    radius: 7.0,
+                    pad: ui.Insets.xy(11.0, 6.0),
+                    font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+                    color: .Some(nc),
+                    text_trim: .Cap,
+                })
+                v.row("set_notice", ui.Box { style: n_st, w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                    v.text("nt", s.settings_notice, n_st)
+                })
+            }
+
+            v.scroll("set_scroll", ui.Box { style: scroll_st, w: .Fill, h: .Fill }, |mut v| {
+                v.col("set_list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+
+                    // ---------------- Performance ----------------
+                    v.col("sec_perf", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        draw_settings_head(mut v, .Sliders, "Performance", sec_title_st)
+
+                        v.col("set_q_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            v.text("q_lbl", "Scene render quality", row_lbl_st)
+                            draw_overlay_segments(mut v, "set_q", ["Low", "Balanced", "High"], quality_index(s.config.quality), seg_w, { ix => Msg.SetQuality { ix } })
+                            v.text("q_hint", quality_hint(s.config.quality), hint_st)
+                        })
+
+                        v.col("set_fps_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            v.text("f_lbl", "Scene frame rate (FPS)", row_lbl_st)
+                            draw_overlay_segments(mut v, "set_fps", ["15", "24", "30", "60"], fps_index(s.config.fps), seg_w, { ix => Msg.SetFps { ix } })
+                            v.text("f_hint", fps_hint(s.config.fps), hint_st)
+                        })
+
+                        v.col("set_yt_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            v.text("yt_lbl", "Default YouTube quality", row_lbl_st)
+                            draw_overlay_segments(mut v, "set_yt", ["1080p", "2K", "4K"], s.yt_height_ix, seg_w, { ix => Msg.SetYtHeight { ix } })
+                            v.text("yt_hint", "Applied to new YouTube streams and offline downloads.", hint_st)
+                        })
+                    })
+
+                    // ---------------- Power & pausing ----------------
+                    v.col("sec_power", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 7.0 }, |mut v| {
+                        draw_settings_head(mut v, .Battery, "Power & Pausing", sec_title_st)
+                        draw_toggle_row(mut v, "set_sw_fs", .Monitor, "Pause for fullscreen apps", s.config.pause_fullscreen, false, Msg.TogglePauseFullscreen)
+                        draw_toggle_row(mut v, "set_sw_bat", .Battery, "Pause on battery saver", s.config.pause_battery, false, Msg.TogglePauseBattery)
+                        v.row("set_lock_note", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
+                            draw_icon_layer(mut v, "lock_ic", .Check, 12.0, col_teal(), false)
+                            v.text("lock_t", "Always pauses automatically while Windows is locked", hint_st)
+                        })
+                    })
+
+                    // ---------------- Startup & system ----------------
+                    v.col("sec_startup", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        draw_settings_head(mut v, .Power, "Startup & System", sec_title_st)
+                        draw_toggle_row(mut v, "set_sw_auto", .Power, "Start Sarab with Windows", s.autostart_on, false, Msg.ToggleAutostart)
+                        v.text("auto_hint", "Launches sarab.exe at sign-in (HKCU Run, no admin required).", hint_st)
+                    })
+
+                    // ---------------- Library & storage ----------------
+                    v.col("sec_storage", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        draw_settings_head(mut v, .Folder, "Library & Storage", sec_title_st)
+                        v.row("set_folder_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                            draw_pill_btn_icon(mut v, "set_pics", .Some(.Image), "Pictures", col_text(), col_well(), col_border(), 30.0, false, Msg.OpenPicturesFolder)
+                            draw_pill_btn_icon(mut v, "set_vids", .Some(.Film), "Videos", col_text(), col_well(), col_border(), 30.0, false, Msg.OpenVideosFolder)
+                            draw_pill_btn_icon(mut v, "set_data", .Some(.Folder), "Data folder", col_text(), col_well(), col_border(), 30.0, false, Msg.OpenDataFolder)
+                        })
+                        v.row("set_cache_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                            draw_pill_btn_icon(mut v, "set_clr_thumbs", .Some(.Trash), "Clear thumbnails", col_amber(), col_amber().with_alpha(0.10), col_amber().with_alpha(0.40), 30.0, false, Msg.ClearThumbCache)
+                            draw_pill_btn_icon(mut v, "set_clr_streams", .Some(.Trash), "Clear stream cache", col_amber(), col_amber().with_alpha(0.10), col_amber().with_alpha(0.40), 30.0, false, Msg.ClearStreamCache)
+                        })
+                        v.text("storage_hint", "Caches rebuild automatically; offline YouTube MP4s are kept.", hint_st)
+                    })
+
+                    // ---------------- About ----------------
+                    v.col("sec_about", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        draw_settings_head(mut v, .Brand, "About", sec_title_st)
+                        v.row("about_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                            v.text("ver", "Sarab ${sarab.VERSION}", mono_st)
+                            if s.worker_online {
+                                v.text("worker_state", "Worker online - PID ${s.status.pid}", online_st)
+                            } else {
+                                v.text("worker_state", "Worker offline", offline_st)
+                            }
+                        })
+                        v.row("about_links", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                            draw_pill_btn_icon(mut v, "set_repo", .Some(.Folder), "GitHub repository", col_text(), col_well(), col_border(), 30.0, false, Msg.OpenRepository)
+                            draw_pill_btn_icon(mut v, "set_issue", .Some(.Refresh), "Report an issue", col_text(), col_well(), col_border(), 30.0, false, Msg.OpenIssues)
+                        })
+                        v.text("about_hint", "Native Blood UI - MIT License - separate worker and manager.", hint_st)
+                    })
+                })
+            })
+
+            v.row("set_footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                draw_pill_btn_icon(mut v, "set_reset", .Some(.Refresh), "Reset defaults", col_danger(), col_danger().with_alpha(0.10), col_danger().with_alpha(0.40), 31.0, false, Msg.ResetSettings)
+                draw_solid_cta_icon(mut v, "set_done", .Some(.Check), "Done", col_on_teal(), col_teal(), col_teal_bright(), false, 31.0, false, Msg.CloseSettings)
+            })
+        })
+    })
+}
+
 priv fn draw_downloads_overlay(s: AppState, mut v: ui.View<Msg>) {
     if !s.show_downloads {
         return
@@ -2023,27 +2347,31 @@ priv fn draw_downloads_overlay(s: AppState, mut v: ui.View<Msg>) {
         shadow_alpha: 0.55,
         radius: 12.0,
         pad: ui.Insets.all(16.0),
+        overlay: true,
     })
+    let scroll_st = v.style(ui.Style {})
     let head_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(col_text()) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(col_muted()) })
 
     v.row("dl_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(14.0) }, |mut v| {
+        v.on_click(Msg.CloseDownloadsDrawer)
         v.col("dl_drawer", ui.Box { style: drawer_st, w: .Fixed { pt: 460.0 }, h: .Fill, gap: 12.0 }, |mut v| {
+            v.describe_dialog()
             v.row("dl_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
                 v.row("dl_hdr_row", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }, |mut v| {
-                    draw_icon_overlay(mut v, "dl_hdr_ic", .Download, 18.0, col_teal())
+                    draw_icon(mut v, "dl_hdr_ic", .Download, 18.0, col_teal())
                     v.col("dl_hdr_txt", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
                         v.text("h", "Downloads & Offline Storage", head_st)
                         v.text("s", "Pause keeps .part progress · Delete removes MP4", sub_st)
                     })
                 })
-                draw_pill_btn_icon(mut v, "close_dl", .Some(.Close), "Close", col_text(), col_card(), col_border(), 28.0, true, Msg.CloseDownloadsDrawer)
+                draw_pill_btn_icon(mut v, "close_dl", .Some(.Close), "Close", col_text(), col_card(), col_border(), 28.0, false, Msg.CloseDownloadsDrawer)
             })
 
-            v.scroll("dl_list_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.scroll("dl_list_scroll", ui.Box { style: scroll_st, w: .Fill, h: .Fill }, |mut v| {
                 v.col("dl_list", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }, |mut v| {
                     if s.downloads.len() == 0u64 {
-                        draw_empty_card(mut v, "dl_empty", .Download, "No downloads yet", "YouTube links stream directly without filling your disk. Use Download or Save Offline anytime to keep a local copy.", "Close", .Close, true, Msg.CloseDownloadsDrawer)
+                        draw_empty_card(mut v, "dl_empty", .Download, "No downloads yet", "YouTube links stream directly without filling your disk. Use Download or Save Offline anytime to keep a local copy.", "Close", .Close, false, Msg.CloseDownloadsDrawer)
                     } else {
                         for i in 0..s.downloads.len() {
                             let job = s.downloads[i]
@@ -2082,21 +2410,21 @@ priv fn draw_downloads_overlay(s: AppState, mut v: ui.View<Msg>) {
                                 v.row("j_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                                     match job.state {
                                         .Queued | .Downloading => {
-                                            draw_pill_btn_icon(mut v, "jpause", .Some(.Pause), "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 26.0, true, Msg.PauseDownload { id: job.id.clone() })
-                                            draw_pill_btn_icon(mut v, "jcancel", .Some(.Close), "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, true, Msg.CancelDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jpause", .Some(.Pause), "Pause", col_amber(), col_amber().with_alpha(0.14), col_amber().with_alpha(0.5), 26.0, false, Msg.PauseDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jcancel", .Some(.Close), "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, false, Msg.CancelDownload { id: job.id.clone() })
                                         }
                                         .Paused => {
-                                            draw_solid_cta_icon(mut v, "jres", .Some(.Play), "Resume", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, true, Msg.ResumeDownload { id: job.id.clone() })
-                                            draw_pill_btn_icon(mut v, "jcan", .Some(.Close), "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, true, Msg.CancelDownload { id: job.id.clone() })
+                                            draw_solid_cta_icon(mut v, "jres", .Some(.Play), "Resume", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, false, Msg.ResumeDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jcan", .Some(.Close), "Cancel", col_danger(), col_danger().with_alpha(0.12), col_danger().with_alpha(0.45), 26.0, false, Msg.CancelDownload { id: job.id.clone() })
                                         }
                                         .Done => {
-                                            draw_pill_btn_icon(mut v, "jplay", .Some(.Play), "Apply", col_teal(), col_teal().with_alpha(0.14), col_teal().with_alpha(0.5), 26.0, true, Msg.RefreshYouTubeStream { id: job.id.clone() })
-                                            draw_pill_btn_icon(mut v, "jdel", .Some(.Trash), "Delete File", col_amber(), col_amber().with_alpha(0.12), col_amber().with_alpha(0.45), 26.0, true, Msg.DeleteOfflineCopy { id: job.id.clone() })
-                                            draw_pill_btn_icon(mut v, "jdis", .Some(.Close), "Dismiss", col_muted(), col_well(), col_border(), 26.0, true, Msg.DismissDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jplay", .Some(.Play), "Apply", col_teal(), col_teal().with_alpha(0.14), col_teal().with_alpha(0.5), 26.0, false, Msg.RefreshYouTubeStream { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jdel", .Some(.Trash), "Delete File", col_amber(), col_amber().with_alpha(0.12), col_amber().with_alpha(0.45), 26.0, false, Msg.DeleteOfflineCopy { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jdis", .Some(.Close), "Dismiss", col_muted(), col_well(), col_border(), 26.0, false, Msg.DismissDownload { id: job.id.clone() })
                                         }
                                         .Failed | .Cancelled => {
-                                            draw_solid_cta_icon(mut v, "jret", .Some(.Refresh), "Retry", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, true, Msg.ResumeDownload { id: job.id.clone() })
-                                            draw_pill_btn_icon(mut v, "jdis", .Some(.Close), "Dismiss", col_muted(), col_well(), col_border(), 26.0, true, Msg.DismissDownload { id: job.id.clone() })
+                                            draw_solid_cta_icon(mut v, "jret", .Some(.Refresh), "Retry", col_on_teal(), col_teal(), col_teal_bright(), false, 26.0, false, Msg.ResumeDownload { id: job.id.clone() })
+                                            draw_pill_btn_icon(mut v, "jdis", .Some(.Close), "Dismiss", col_muted(), col_well(), col_border(), 26.0, false, Msg.DismissDownload { id: job.id.clone() })
                                         }
                                     }
                                 })
@@ -2118,7 +2446,9 @@ priv fn app_draw(s: AppState, mut v: ui.View<Msg>) {
         v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
             v.key(.Char { ch: 110u32 }, ui.Mods {}, Msg.NextWallpaper)
             v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.Rescan)
-            if s.show_downloads {
+            if s.show_settings {
+                v.key(.Escape, ui.Mods {}, Msg.CloseSettings)
+            } else if s.show_downloads {
                 v.key(.Escape, ui.Mods {}, Msg.CloseDownloadsDrawer)
             } else {
                 v.key(.Escape, ui.Mods {}, Msg.Quit)
@@ -2133,6 +2463,7 @@ priv fn app_draw(s: AppState, mut v: ui.View<Msg>) {
         })
 
         draw_downloads_overlay(s, mut v)
+        draw_settings_overlay(s, mut v)
     })
 }
 
@@ -2177,6 +2508,9 @@ priv fn run_manager() -> u8 needs { HostManager, ui.WindowHost, std.sys.Host } {
     let stream_job = sarab.youtube_stream_job_file(data)
     let stream_script = sarab.data_file(data, "yt_stream.ps1")
     let dl_script = sarab.data_file(data, "yt_download.ps1")
+    let initial_config = sarab.decode_config(read_text_or(cfg_path, ""))
+    let cli_args = std.os.args()
+    let start_in_settings = contains_str(cli_args.view_of(), "--settings")
     let state = AppState {
         exe_path: argv0,
         data_dir: data,
@@ -2192,7 +2526,7 @@ priv fn run_manager() -> u8 needs { HostManager, ui.WindowHost, std.sys.Host } {
         yt_stream_job_path: stream_job,
         yt_stream_script_path: stream_script,
         yt_dl_script_path: dl_script,
-        config: sarab.decode_config(read_text_or(cfg_path, "")),
+        config: initial_config,
         library: sarab.Library.new(),
         entries: Vec.new(),
         cached_yt_ids: Vec.new(),
@@ -2204,10 +2538,14 @@ priv fn run_manager() -> u8 needs { HostManager, ui.WindowHost, std.sys.Host } {
         active_tab: .All,
         search_field: ui.TextField {},
         yt_field: ui.TextField {},
-        yt_height_ix: 1u64,
+        yt_height_ix: yt_height_index(initial_config.yt_height),
         yt_resolving: false,
         yt_resolve_started_unix: 0u64,
         show_downloads: false,
+        show_settings: start_in_settings,
+        autostart_on: HostManager.autostart_get() != 0i32,
+        settings_notice: "",
+        settings_notice_is_err: false,
         status: sarab.Status.empty(),
         worker_online: false,
         notice: "",

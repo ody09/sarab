@@ -11,6 +11,8 @@ pub enum Quality {
 pub const FPS_MIN: u32 = 1u32
 pub const FPS_MAX: u32 = 60u32
 pub const DEFAULT_FPS: u32 = 30u32
+pub const YT_HEIGHT_DEFAULT: u32 = 1440u32
+pub const YT_HEIGHT_CHOICES: [u32; 3] = [1080u32, 1440u32, 2160u32]
 
 pub fn Quality.scale_permille(q: Quality) -> u32 {
     match q {
@@ -74,6 +76,17 @@ pub fn normalize_fps(fps: u32) -> u32 {
     }
 }
 
+/// Snap a YouTube quality height to the nearest supported preset (`1080`, `1440`, `2160`).
+pub fn normalize_yt_height(height: u32) -> u32 {
+    if height >= 2160u32 {
+        2160u32
+    } else if height >= 1440u32 {
+        1440u32
+    } else {
+        1080u32
+    }
+}
+
 /// Persisted user settings (`config.json`).
 @derive(Copy, Eq, Show)
 pub struct Config {
@@ -82,6 +95,7 @@ pub struct Config {
     pub pause_fullscreen: bool
     pub pause_battery: bool
     pub user_paused: bool
+    pub yt_height: u32
 }
 
 pub fn Config.default() -> Config {
@@ -91,6 +105,7 @@ pub fn Config.default() -> Config {
         pause_fullscreen: true,
         pause_battery: true,
         user_paused: false,
+        yt_height: YT_HEIGHT_DEFAULT,
     }
 }
 
@@ -102,6 +117,7 @@ pub fn Config.normalized(c: Config) -> Config {
         pause_fullscreen: c.pause_fullscreen,
         pause_battery: c.pause_battery,
         user_paused: c.user_paused,
+        yt_height: normalize_yt_height(c.yt_height),
     }
 }
 
@@ -166,19 +182,24 @@ priv fn config_from_json(text: str) -> Config fails { std.json.Bad } {
         .Some(f) => f.as_bool()?,
         .None => d.user_paused,
     }
+    let yt_height_v = match c.get_field("yt_height")? {
+        .Some(f) => f.as_i64()?,
+        .None => d.yt_height.to_i64(),
+    }
     Config {
         fps: normalize_fps(if fps_v < 0i64 { 0u32 } else if fps_v > 1000i64 { 1000u32 } else { fps_v.to_u32() }),
         quality: parse_quality(quality_v),
         pause_fullscreen: fullscreen_v,
         pause_battery: battery_v,
         user_paused: paused_v,
+        yt_height: normalize_yt_height(if yt_height_v < 0i64 { 0u32 } else if yt_height_v > 4320i64 { 4320u32 } else { yt_height_v.to_u32() }),
     }
 }
 
 /// Render settings as pretty, hand-editable JSON.
 pub fn encode_config(c: Config) -> str {
     let cc = c.normalized()
-    "{\n  \"schema\": 1,\n  \"fps\": ${cc.fps},\n  \"quality\": \"${Quality.key(cc.quality)}\",\n  \"pause_fullscreen\": ${show_bool(cc.pause_fullscreen)},\n  \"pause_battery\": ${show_bool(cc.pause_battery)},\n  \"user_paused\": ${show_bool(cc.user_paused)}\n}\n"
+    "{\n  \"schema\": 1,\n  \"fps\": ${cc.fps},\n  \"quality\": \"${Quality.key(cc.quality)}\",\n  \"pause_fullscreen\": ${show_bool(cc.pause_fullscreen)},\n  \"pause_battery\": ${show_bool(cc.pause_battery)},\n  \"user_paused\": ${show_bool(cc.user_paused)},\n  \"yt_height\": ${cc.yt_height}\n}\n"
 }
 
 pub fn show_bool(b: bool) -> str {

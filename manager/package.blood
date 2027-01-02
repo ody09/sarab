@@ -1,7 +1,7 @@
 /// Sarab manager: native Blood UI to browse, preview and apply wallpapers, and control the worker.
 Package {
     name: "sarab.manager"
-    version: "0.3.2"
+    version: "0.4.0"
     entry: "sarab.manager.main"
     src: "src"
     windows: Windows {
@@ -22,7 +22,7 @@ Package {
         windows: Link {
             c_sources: ["platform/win32_exec.c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00"]
-            libs: ["kernel32", "user32"]
+            libs: ["kernel32", "user32", "advapi32", "shell32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

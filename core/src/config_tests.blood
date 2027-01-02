@@ -5,14 +5,22 @@ test "config: defaults and normalization clamp frame rate" {
     let d = Config.default()
     assert d.fps == 30u32 && d.quality == .Low
     assert d.pause_fullscreen && d.pause_battery && !d.user_paused
+    assert d.yt_height == 1440u32
     assert normalize_fps(0u32) == 1u32
     assert normalize_fps(1u32) == 1u32
     assert normalize_fps(45u32) == 45u32
     assert normalize_fps(60u32) == 60u32
     assert normalize_fps(240u32) == 60u32
-    let c = Config { fps: 999u32, quality: .High, pause_fullscreen: false, pause_battery: true, user_paused: true }
+    assert normalize_yt_height(0u32) == 1080u32
+    assert normalize_yt_height(720u32) == 1080u32
+    assert normalize_yt_height(1080u32) == 1080u32
+    assert normalize_yt_height(1440u32) == 1440u32
+    assert normalize_yt_height(2160u32) == 2160u32
+    assert normalize_yt_height(4320u32) == 2160u32
+    let c = Config { fps: 999u32, quality: .High, pause_fullscreen: false, pause_battery: true, user_paused: true, yt_height: 4320u32 }
     let n = c.normalized()
     assert n.fps == 60u32 && n.quality == .High && !n.pause_fullscreen && n.user_paused
+    assert n.yt_height == 2160u32
 }
 
 test "config: quality keys, parsing and scales" {
@@ -36,13 +44,14 @@ test "config: scaled render sizes stay in range" {
 }
 
 test "config: encode and decode round-trip" {
-    let c = Config { fps: 24u32, quality: .High, pause_fullscreen: false, pause_battery: false, user_paused: true }
+    let c = Config { fps: 24u32, quality: .High, pause_fullscreen: false, pause_battery: false, user_paused: true, yt_height: 2160u32 }
     let text = encode_config(c)
     assert text.contains("\"fps\": 24")
     assert text.contains("\"quality\": \"high\"")
     assert text.contains("\"pause_fullscreen\": false")
     assert text.contains("\"pause_battery\": false")
     assert text.contains("\"user_paused\": true")
+    assert text.contains("\"yt_height\": 2160")
     assert decode_config(text) == c
     assert decode_config(encode_config(Config.default())) == Config.default()
 }
@@ -55,6 +64,11 @@ test "config: missing fields take defaults, bad input falls back safely" {
     assert partial.pause_fullscreen
     assert !partial.pause_battery
     assert !partial.user_paused
+    assert partial.yt_height == 1440u32
+    assert decode_config("{\"yt_height\": 1080}").yt_height == 1080u32
+    assert decode_config("{\"yt_height\": 2160}").yt_height == 2160u32
+    assert decode_config("{\"yt_height\": 500}").yt_height == 1080u32
+    assert decode_config("{\"yt_height\": 9000}").yt_height == 2160u32
     assert decode_config("{\"fps\": -10}").fps == 1u32
     assert decode_config("{\"fps\": \"fast\"}") == Config.default()
     assert decode_config("not json") == Config.default()

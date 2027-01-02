@@ -2,6 +2,29 @@
 
 All notable changes to **Sarab** are documented in this file.
 
+## [0.4.0] - 2027-01-02
+
+### Added
+- **Settings Drawer (`manager/src/main.blood`, `manager/src/icons.blood`, `manager/src/model.blood`)**:
+  - New right-side overlay drawer with a gear topbar button, inspector *All settings* shortcut, and `sarab-manager.exe --settings` startup flag. Closes via *Close*, *Done*, `Esc`, or clicking the scrim.
+  - **Performance:** scene quality (`Low`/`Balanced`/`High`), scene FPS (`15`/`24`/`30`/`60`) with hints, and default YouTube quality (`1080p`/`2K`/`4K`).
+  - **Power & Pausing:** pause for fullscreen apps, pause on battery saver, and a permanent note that session lock always pauses.
+  - **Startup & System:** *Start Sarab with Windows* toggle writing `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Sarab` to the quoted sibling `sarab.exe` (no admin, no worker required); verifies the worker binary before enabling (`manager/platform/win32_exec.c`).
+  - **Library & Storage:** open Pictures/Videos/Data folders and clear thumbnail or stream caches with inline status notices (offline MP4s in `cache\youtube` are preserved).
+  - **About:** version, worker online/PID state, GitHub repository and issue links, and a pinned footer with **Reset defaults** (restores `Config.default()`, preserves `user_paused`, reloads worker) and **Done**.
+- **`yt_height` Config Field (`core/src/config.blood`, `core/src/config_tests.blood`, `worker/src/main.blood`)**:
+  - Persisted default YouTube height (`1080`/`1440`/`2160`, default `1440`) with normalization, encode/decode, and round-trip tests.
+  - Worker `write_config` merges disk `yt_height` so pause/resume/tray config writes never overwrite the manager-owned value.
+- **UI Regression Test (`manager/src/ui_tests.blood`)**: overlay drawer wheel-scroll test covering inherited `overlay` layer routing.
+
+### Fixed
+- **Overlay Drawer Scrolling & Click Routing (`manager/src/main.blood`)**: removed explicit `overlay: true` from descendants inside the Settings and Downloads drawers (they now inherit the overlay layer), preventing containers from becoming `blocks_input` modal backdrops above scroll routes; Settings content now scrolls to reveal all cards including About/Reset, and the Downloads overlay uses the same corrected structure.
+
+### Documentation
+- Updated `README.md` and `docs/README.ar.md` for v0.4.0 (Settings drawer, portable unsigned archive note, limitations).
+- Rewrote `docs/benchmarks-and-limitations.md` with GPU video/YouTube figures (`~101.2 MB` WS / `~120.0 MB` private, `1.2–2.2 ms` frame time), settings/cache notes, and current coverage/limitations.
+- Updated `AGENTS.md` IPC contract (`yt_height`, `uncache <id>`, `youtube.json`, `yt_downloads.json`, `yt_stream_job.txt`, helper scripts, cache folders, autostart registry value) and UI overlay-layer rule.
+
 ## [0.3.2] - 2026-12-27
 
 ### Added & Improved

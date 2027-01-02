@@ -163,6 +163,39 @@ pub fn yt_height_at(ix: u64) -> u32 {
     }
 }
 
+/// Preset index in `YT_HEIGHTS` for a persisted `Config.yt_height` value.
+pub fn yt_height_index(height: u32) -> u64 {
+    let snapped = sarab.normalize_yt_height(height)
+    for i in 0..3u64 {
+        if YT_HEIGHTS[i] == snapped {
+            return i
+        }
+    }
+    1u64
+}
+
+/// Short human explanation shown under the scene quality selector.
+pub fn quality_hint(q: sarab.Quality) -> str {
+    match q {
+        .Low => "50% internal resolution - lightest CPU and memory (recommended)"
+        .Balanced => "67% internal resolution - sharper motion, uses more CPU"
+        .High => "100% native resolution - heaviest on CPU at 1440p and above"
+    }
+}
+
+/// Short human explanation shown under the scene frame-rate selector.
+pub fn fps_hint(fps: u32) -> str {
+    if fps <= 15u32 {
+        "15 FPS - lowest CPU usage; best for battery or older laptops"
+    } else if fps <= 24u32 {
+        "24 FPS - cinematic motion with modest CPU usage"
+    } else if fps <= 30u32 {
+        "30 FPS - smooth default; recommended with Low quality"
+    } else {
+        "60 FPS - extra smooth scenes; noticeably heavier on CPU"
+    }
+}
+
 /// Format bytes as one-decimal megabytes (MiB), e.g. `"16.4 MB"`.
 pub fn format_mb(bytes: u64) -> str {
     let tenths = (bytes * 10u64 + 524_288u64) / 1_048_576u64

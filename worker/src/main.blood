@@ -157,7 +157,17 @@ priv fn embed_mode_str(host: u64) -> str needs { HostSarab } {
 // ---------------------------------------------------------------------------
 
 priv fn write_config(w: Worker) needs { std.sys.Fs } {
-    let _ok = write_atomic_text(w.config_path, sarab.encode_config(w.config))
+    // Keep manager-owned fields the worker does not consume (default YouTube quality) intact.
+    let disk = sarab.decode_config(read_text_or(w.config_path, ""))
+    let merged = sarab.Config {
+        fps: w.config.fps,
+        quality: w.config.quality,
+        pause_fullscreen: w.config.pause_fullscreen,
+        pause_battery: w.config.pause_battery,
+        user_paused: w.config.user_paused,
+        yt_height: disk.yt_height,
+    }
+    let _ok = write_atomic_text(w.config_path, sarab.encode_config(merged))
 }
 
 priv fn save_selection(w: Worker) needs { std.sys.Fs } {

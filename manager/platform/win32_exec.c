@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -79,5 +80,70 @@ __declspec(dllexport) int32_t sarab_mgr_kill_pid(uint64_t pid) {
     BOOL ok = TerminateProcess(hp, 1);
     CloseHandle(hp);
     return ok ? 1 : 0;
+}
+
+static int utf8_to_wide(const uint8_t *utf8, uint64_t length, wchar_t *out, int out_cap) {
+    if (!utf8 || length == 0 || length > 32767 || !out || out_cap <= 0) return 0;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)utf8, (int)length, out, out_cap);
+    if (n > 0 && n < out_cap) {
+        out[n] = 0;
+        return n;
+    }
+    return 0;
+}
+
+// Reads the HKCU Run value written by both the worker tray menu and this manager.
+__declspec(dllexport) int32_t sarab_mgr_autostart_get(void) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &k) !=
+        ERROR_SUCCESS) {
+        return 0;
+    }
+    wchar_t buf[1024];
+    DWORD sz = sizeof(buf);
+    DWORD type = 0;
+    LONG r = RegQueryValueExW(k, L"Sarab", NULL, &type, (LPBYTE)buf, &sz);
+    RegCloseKey(k);
+    return (r == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ)) ? 1 : 0;
+}
+
+// Enables by writing the quoted absolute path of the worker exe to HKCU Run\Sarab; disables by deleting it.
+__declspec(dllexport) int32_t sarab_mgr_autostart_set(int32_t enabled, const uint8_t *exe_utf8, uint64_t length) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, NULL, 0,
+                        KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) {
+        return 0;
+    }
+    int32_t ok = 0;
+    if (!enabled) {
+        LONG r = RegDeleteValueW(k, L"Sarab");
+        ok = (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND) ? 1 : 0;
+    } else {
+        wchar_t raw[1024];
+        wchar_t full[1024];
+        if (utf8_to_wide(exe_utf8, length, raw, (int)(sizeof(raw) / sizeof(raw[0])))) {
+            DWORD fn = GetFullPathNameW(raw, (DWORD)(sizeof(full) / sizeof(full[0])) - 2, full, NULL);
+            if (fn > 0 && fn + 2 < (DWORD)(sizeof(full) / sizeof(full[0]))) {
+                wchar_t val[1030];
+                val[0] = L'"';
+                wcscpy(val + 1, full);
+                size_t l = wcslen(val);
+                val[l] = L'"';
+                val[l + 1] = 0;
+                LONG r = RegSetValueExW(k, L"Sarab", 0, REG_SZ, (const BYTE *)val,
+                                        (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
+                ok = (r == ERROR_SUCCESS) ? 1 : 0;
+            }
+        }
+    }
+    RegCloseKey(k);
+    return ok;
+}
+
+__declspec(dllexport) int32_t sarab_mgr_open_url(const uint8_t *url_utf8, uint64_t length) {
+    wchar_t url[2048];
+    if (!utf8_to_wide(url_utf8, length, url, (int)(sizeof(url) / sizeof(url[0])))) return 0;
+    HINSTANCE r = ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+    return ((INT_PTR)r > 32) ? 1 : 0;
 }
 
